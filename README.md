@@ -33,6 +33,8 @@ Requires Python 3.10+. The only dependency is [`httpx`](https://www.python-httpx
 
 ## Quick Start — Download YouTube Videos with Python
 
+Use the [YouTube download API product guide](https://tornadoapi.io/youtube-downloader-api) to choose an output format and storage destination for the example below.
+
 ### Async (recommended for high throughput)
 
 ```python
