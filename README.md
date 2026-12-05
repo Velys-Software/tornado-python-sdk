@@ -14,14 +14,12 @@ Built on a purpose-built extraction engine written in Rust (not a yt-dlp wrapper
 
 ## Why Tornado API?
 
-| | yt-dlp + proxies | Tornado API |
+| | Self-hosted downloader | Tornado API |
 |---|---|---|
-| **Reliability** | Breaks every 2 weeks | 99.998% success rate |
-| **Scale** | Manual infra management | 100 to 100,000+ videos/day |
-| **Blocking** | Constant 403 errors | Zero blocked requests |
+| **Maintenance** | Your team patches it after every source change | Managed service, one HTTP call |
+| **Outcomes** | Errors to read in logs | A final status and reason on every job; failed jobs are not billed |
+| **Scale** | Manual infrastructure management | 100 to 100,000+ videos/day |
 | **Storage** | Download locally, then upload | Direct-to-cloud delivery (zero egress fees) |
-| **Maintenance** | You maintain everything | Fully managed API — one HTTP call |
-| **Speed** | Sequential, slow | 600-1000 videos/hour, sub-minute completion |
 
 ## Installation
 
@@ -46,7 +44,7 @@ async def main():
 
     # Download a YouTube video directly to your S3 bucket
     job_id = await client.create_job(
-        "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        "https://www.youtube.com/watch?v=VIDEO_ID",
         max_resolution="1080",
         format="mp4",
     )
@@ -66,7 +64,7 @@ asyncio.run(main())
 from tornado_sdk import TornadoClient
 
 client = TornadoClient(api_key="your-api-key")
-job_id = client.sync_create_job("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+job_id = client.sync_create_job("https://www.youtube.com/watch?v=VIDEO_ID")
 job = client.sync_wait_for_job(job_id, timeout=300)
 print(f"Download URL: {job.s3_url}")
 ```
@@ -285,6 +283,10 @@ client = TornadoClient(api_key="your_token", auth_mode="bearer")
 pip install -e ".[dev]"
 pytest
 ```
+
+## Content and rights
+
+Only submit content you own, have licensed, or are otherwise authorized to use. A public URL does not grant the right to copy or reuse its content. Use of the API is subject to the [Terms of Service](https://tornadoapi.io/terms) and the [Acceptable Use Policy](https://tornadoapi.io/acceptable-use). Rights holders can report content at [tornadoapi.io/notice-and-takedown](https://tornadoapi.io/notice-and-takedown).
 
 ## License
 
