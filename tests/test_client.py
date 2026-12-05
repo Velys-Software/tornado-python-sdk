@@ -6,6 +6,8 @@ deserializes responses, and raises appropriate exceptions for error codes.
 No real API calls are made — all HTTP traffic is intercepted by respx.
 """
 
+import json
+
 import pytest
 import httpx
 import respx
@@ -389,6 +391,25 @@ async def test_configure_s3(client):
         )
     )
     assert result["provider"] == "s3"
+    await client.close()
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_legacy_bucket_methods_use_user_s3(client):
+    """configure_bucket/delete_bucket must hit /user/s3: /user/bucket was removed."""
+    post = respx.post(f"{BASE_URL}/user/s3").mock(
+        return_value=httpx.Response(200, json={"provider": "s3"})
+    )
+    delete = respx.delete(f"{BASE_URL}/user/s3").mock(
+        return_value=httpx.Response(200, json={"message": "OK"})
+    )
+    with pytest.warns(DeprecationWarning):
+        await client.configure_bucket("https://s3.amazonaws.com", "b", "us-east-1", "AK", "SK")
+    with pytest.warns(DeprecationWarning):
+        await client.delete_bucket()
+    assert post.called and delete.called
+    assert json.loads(post.calls[0].request.content)["bucket"] == "b"
     await client.close()
 
 
