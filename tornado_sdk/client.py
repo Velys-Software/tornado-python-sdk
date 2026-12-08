@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+import warnings
 from typing import Any, Optional, Union
 
 import httpx
@@ -769,14 +770,20 @@ class TornadoClient:
         access_key: str,
         secret_key: str,
     ) -> dict[str, Any]:
-        """Configure legacy S3 bucket (shorthand for configure_s3).
+        """Configure an S3 bucket (deprecated alias of ``configure_s3``).
 
-        This is the original bucket configuration endpoint. For new integrations,
-        prefer ``configure_s3()`` which supports folder_prefix and base_folder.
+        The legacy ``/user/bucket`` route no longer exists on the API. This
+        method now sends the same payload to ``POST /user/s3``. Prefer
+        ``configure_s3()``, which also supports folder_prefix and base_folder.
         """
+        warnings.warn(
+            "configure_bucket() is deprecated, use configure_s3() instead",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         return await self._request(
             "POST",
-            "/user/bucket",
+            "/user/s3",
             json={
                 "endpoint": endpoint,
                 "bucket": bucket,
@@ -787,8 +794,16 @@ class TornadoClient:
         )
 
     async def delete_bucket(self) -> dict[str, Any]:
-        """Remove legacy bucket configuration."""
-        return await self._request("DELETE", "/user/bucket")
+        """Remove the S3 configuration (deprecated alias of ``delete_s3``).
+
+        Sends ``DELETE /user/s3``, which also clears a legacy bucket config.
+        """
+        warnings.warn(
+            "delete_bucket() is deprecated, use delete_s3() instead",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return await self._request("DELETE", "/user/s3")
 
     # =========================================================================
     # Slack Notifications
