@@ -770,40 +770,25 @@ class TornadoClient:
         access_key: str,
         secret_key: str,
     ) -> dict[str, Any]:
-        """Configure an S3 bucket (deprecated alias of ``configure_s3``).
-
-        The legacy ``/user/bucket`` route no longer exists on the API. This
-        method now sends the same payload to ``POST /user/s3``. Prefer
-        ``configure_s3()``, which also supports folder_prefix and base_folder.
-        """
+        """Deprecated alias of ``configure_s3`` for existing callers."""
         warnings.warn(
             "configure_bucket() is deprecated, use configure_s3() instead",
             DeprecationWarning,
             stacklevel=2,
         )
-        return await self._request(
-            "POST",
-            "/user/s3",
-            json={
-                "endpoint": endpoint,
-                "bucket": bucket,
-                "region": region,
-                "access_key": access_key,
-                "secret_key": secret_key,
-            },
-        )
+        return await self.configure_s3(S3StorageConfig(
+            endpoint=endpoint, bucket=bucket, region=region,
+            access_key=access_key, secret_key=secret_key,
+        ))
 
     async def delete_bucket(self) -> dict[str, Any]:
-        """Remove the S3 configuration (deprecated alias of ``delete_s3``).
-
-        Sends ``DELETE /user/s3``, which also clears a legacy bucket config.
-        """
+        """Deprecated alias of ``delete_s3`` for existing callers."""
         warnings.warn(
             "delete_bucket() is deprecated, use delete_s3() instead",
             DeprecationWarning,
             stacklevel=2,
         )
-        return await self._request("DELETE", "/user/s3")
+        return await self.delete_s3()
 
     # =========================================================================
     # Slack Notifications
@@ -912,6 +897,42 @@ class TornadoClient:
                 raise ValueError(f"Invalid job item type: {type(j)}")
         req = CreateBulkRequest(jobs=items, **kwargs)
         return self._request_sync("POST", "/jobs/bulk", json=req.to_dict())
+
+    def sync_configure_s3(self, config: S3StorageConfig) -> dict[str, Any]:
+        """Synchronous version of ``configure_s3``."""
+        return self._request_sync("POST", "/user/s3", json=config.to_dict())
+
+    def sync_delete_s3(self) -> dict[str, Any]:
+        """Synchronous version of ``delete_s3``."""
+        return self._request_sync("DELETE", "/user/s3")
+
+    def sync_configure_bucket(
+        self,
+        endpoint: str,
+        bucket: str,
+        region: str,
+        access_key: str,
+        secret_key: str,
+    ) -> dict[str, Any]:
+        """Deprecated alias of ``sync_configure_s3`` for existing callers."""
+        warnings.warn(
+            "sync_configure_bucket() is deprecated, use sync_configure_s3() instead",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return self.sync_configure_s3(S3StorageConfig(
+            endpoint=endpoint, bucket=bucket, region=region,
+            access_key=access_key, secret_key=secret_key,
+        ))
+
+    def sync_delete_bucket(self) -> dict[str, Any]:
+        """Deprecated alias of ``sync_delete_s3`` for existing callers."""
+        warnings.warn(
+            "sync_delete_bucket() is deprecated, use sync_delete_s3() instead",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return self.sync_delete_s3()
 
     def sync_wait_for_job(
         self,

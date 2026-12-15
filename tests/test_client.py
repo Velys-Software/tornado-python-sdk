@@ -396,21 +396,27 @@ async def test_configure_s3(client):
 
 @respx.mock
 @pytest.mark.asyncio
-async def test_legacy_bucket_methods_use_user_s3(client):
-    """configure_bucket/delete_bucket must hit /user/s3: /user/bucket was removed."""
-    post = respx.post(f"{BASE_URL}/user/s3").mock(
-        return_value=httpx.Response(200, json={"provider": "s3"})
-    )
-    delete = respx.delete(f"{BASE_URL}/user/s3").mock(
-        return_value=httpx.Response(200, json={"message": "OK"})
-    )
-    with pytest.warns(DeprecationWarning):
-        await client.configure_bucket("https://s3.amazonaws.com", "b", "us-east-1", "AK", "SK")
-    with pytest.warns(DeprecationWarning):
-        await client.delete_bucket()
-    assert post.called and delete.called
-    assert json.loads(post.calls[0].request.content)["bucket"] == "b"
-    await client.close()
+@pytest.mark.parametrize("sync", [False, True])
+async def test_legacy_bucket_methods_use_user_s3(client, sync):
+    payload = {
+        "endpoint": "https://s3.amazonaws.com", "bucket": "b", "region": "us-east-1",
+        "access_key": "AK", "secret_key": "SK",
+    }
+    post = respx.post(f"{BASE_URL}/user/s3").respond(200, json={"provider": "s3"})
+    delete = respx.delete(f"{BASE_URL}/user/s3").respond(200, json={"message": "OK"})
+    try:
+        with pytest.warns(DeprecationWarning, match="configure_s3"):
+            result = (client.sync_configure_bucket(**payload) if sync
+                      else await client.configure_bucket(**payload))
+        assert result == {"provider": "s3"}
+        with pytest.warns(DeprecationWarning, match="delete_s3"):
+            result = client.sync_delete_bucket() if sync else await client.delete_bucket()
+        assert result == {"message": "OK"}
+        assert post.call_count == delete.call_count == 1
+        assert json.loads(post.calls[0].request.content) == payload
+        assert delete.calls[0].request.content == b""
+    finally:
+        await client.close()
 
 
 @respx.mock
