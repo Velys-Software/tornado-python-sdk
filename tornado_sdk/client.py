@@ -68,9 +68,14 @@ _NEVER_RETRIED_CODES = frozenset(
         "monthly_job_limit_reached",
     }
 )
-# 5xx the API answers before writing anything: the only 5xx retried on a POST,
-# where a 5xx without a known code (proxy page, lost reply) could hide a new job.
-_RETRYABLE_5XX_CODES = frozenset(
+# Every 5xx the API retries by policy (derived from the API's retry fixture by
+# tests/test_retry_policy.py). On a POST only a 5xx with one of these codes is
+# retried: the API names the one case where a new job may exist
+# (job_creation_unavailable, never retried), while a 5xx without a known code
+# (proxy page, lost reply) could hide one. Resending a code here is safe because
+# the API skips what is done (batch_partially_started, storage_delete_failed),
+# not because nothing was written.
+_RETRIED_5XX_CODES = frozenset(
     {
         "batch_partially_started",
         "billing_status_unavailable",
@@ -105,7 +110,7 @@ def _should_retry(method: str, error: TornadoAPIError) -> bool:
     if error.status_code == 429 or error.code in _RETRIED_4XX_CODES:
         return True
     if error.status_code >= 500:
-        return method.upper() != "POST" or error.code in _RETRYABLE_5XX_CODES
+        return method.upper() != "POST" or error.code in _RETRIED_5XX_CODES
     return False
 
 

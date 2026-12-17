@@ -7,7 +7,7 @@ name; refresh it when the API publishes a new code.
 import json
 from pathlib import Path
 
-from tornado_sdk.client import _NEVER_RETRIED_CODES, _RETRIED_4XX_CODES, _RETRYABLE_5XX_CODES
+from tornado_sdk.client import _NEVER_RETRIED_CODES, _RETRIED_4XX_CODES, _RETRIED_5XX_CODES
 
 POLICY = json.loads((Path(__file__).parent / "fixtures" / "error_retry_policy.json").read_text())
 
@@ -27,7 +27,7 @@ def test_retryable_5xx_codes_follow_the_policy():
         for p in POLICY
         if p["retry"] != "no" and any(s >= 500 for s in p["status"])
     }
-    assert set(_RETRYABLE_5XX_CODES) == expected
+    assert set(_RETRIED_5XX_CODES) == expected
 
 
 def test_retried_4xx_codes_follow_the_policy():
