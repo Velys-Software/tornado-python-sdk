@@ -405,6 +405,59 @@ async def test_unavailable_is_retried_after_the_api_wait(monkeypatch):
 
 @respx.mock
 @pytest.mark.asyncio
+async def test_a_wait_longer_than_a_minute_is_raised_at_once(monkeypatch):
+    """hourly_rate_cap_reached can ask for an hour: the caller decides, not a sleep."""
+    waits = []
+
+    async def record(seconds):
+        waits.append(seconds)
+
+    monkeypatch.setattr("asyncio.sleep", record)
+    route = respx.post(f"{BASE_URL}/jobs").mock(
+        return_value=httpx.Response(
+            429,
+            json={"error": "hourly_rate_cap_reached", "message": "Wait.", "retry_after": 3600},
+            headers={"Retry-After": "3600"},
+        )
+    )
+    retrying = TornadoClient(api_key="test-key", max_retries=3)
+    with pytest.raises(TornadoAPIError) as exc_info:
+        await retrying.create_job("https://youtube.com/watch?v=abc")
+    assert exc_info.value.code == "hourly_rate_cap_reached"
+    assert route.call_count == 1
+    assert waits == []
+    await retrying.close()
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_an_idempotency_key_in_progress_is_sent_again_after_its_wait(monkeypatch):
+    """409 idempotency_key_in_progress says how long to wait, then answers."""
+    waits = []
+
+    async def record(seconds):
+        waits.append(seconds)
+
+    monkeypatch.setattr("asyncio.sleep", record)
+    route = respx.get(f"{BASE_URL}/jobs/x").mock(
+        side_effect=[
+            httpx.Response(
+                409,
+                json={"error": "idempotency_key_in_progress", "message": "Retry in 2 seconds.", "retry_after": 2},
+            ),
+            httpx.Response(404, json={"error": "job_not_found", "message": "No such job."}),
+        ]
+    )
+    retrying = TornadoClient(api_key="test-key", max_retries=2)
+    with pytest.raises(NotFoundError):
+        await retrying.get_job("x")
+    assert route.call_count == 2
+    assert waits == [2]
+    await retrying.close()
+
+
+@respx.mock
+@pytest.mark.asyncio
 async def test_plain_text_error_keeps_its_text(client):
     """A proxy page that is not JSON still gives a readable message."""
     respx.get(f"{BASE_URL}/jobs/x").mock(return_value=httpx.Response(502, text="Bad gateway"))

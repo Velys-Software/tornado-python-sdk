@@ -90,6 +90,10 @@ _RETRYABLE_5XX_CODES = frozenset(
     }
 )
 
+# The 4xx the API asks to send again after its wait: the same request, with the
+# same idempotency key, gets the earlier request's answer once it is ready.
+_RETRIED_4XX_CODES = frozenset({"idempotency_key_in_progress"})
+
 
 def _resendable(method: str, error: httpx.HTTPError) -> bool:
     return method.upper() != "POST" or isinstance(error, httpx.ConnectError)
@@ -98,7 +102,7 @@ def _resendable(method: str, error: httpx.HTTPError) -> bool:
 def _should_retry(method: str, error: TornadoAPIError) -> bool:
     if error.code in _NEVER_RETRIED_CODES:
         return False
-    if error.status_code == 429:
+    if error.status_code == 429 or error.code in _RETRIED_4XX_CODES:
         return True
     if error.status_code >= 500:
         return method.upper() != "POST" or error.code in _RETRYABLE_5XX_CODES
@@ -116,9 +120,21 @@ def _retry_after(response: httpx.Response, body: dict[str, Any]) -> Optional[int
         return None
 
 
-def _wait(error: TornadoAPIError, attempt: int) -> int:
-    """The API's own wait when it gives one (0 included), else exponential backoff."""
-    return error.retry_after if error.retry_after is not None else 2 ** attempt
+# Longest wait the client sleeps through. Beyond it (``hourly_rate_cap_reached``
+# can ask for an hour) the error is raised at once, so the caller decides.
+_MAX_RETRY_AFTER = 60
+
+
+def _retry_delay(method: str, error: TornadoAPIError, attempt: int) -> Optional[int]:
+    """Seconds to wait before sending again, or None to raise now.
+
+    The API's own wait when it gives one (0 included), else exponential backoff;
+    never a wait longer than ``_MAX_RETRY_AFTER``.
+    """
+    if not _should_retry(method, error):
+        return None
+    wait = error.retry_after if error.retry_after is not None else 2 ** attempt
+    return wait if wait <= _MAX_RETRY_AFTER else None
 
 
 class TornadoClient:
@@ -233,8 +249,9 @@ class TornadoClient:
                 return self._handle_response(response)
             except TornadoAPIError as e:
                 # 429 and 5xx, as the API's retry policy allows; the rest at once.
-                if attempt < self.max_retries and _should_retry(method, e):
-                    await asyncio.sleep(_wait(e, attempt))
+                delay = _retry_delay(method, e, attempt)
+                if attempt < self.max_retries and delay is not None:
+                    await asyncio.sleep(delay)
                     last_exc = e
                     continue
                 raise
@@ -269,8 +286,9 @@ class TornadoClient:
                 response = client.request(method, path, json=json, params=params)
                 return self._handle_response(response)
             except TornadoAPIError as e:
-                if attempt < self.max_retries and _should_retry(method, e):
-                    time.sleep(_wait(e, attempt))
+                delay = _retry_delay(method, e, attempt)
+                if attempt < self.max_retries and delay is not None:
+                    time.sleep(delay)
                     last_exc = e
                     continue
                 raise
