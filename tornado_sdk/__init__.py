@@ -46,6 +46,7 @@ from tornado_sdk.exceptions import (
     TornadoError,        # Base exception for all SDK errors
     TornadoAPIError,     # HTTP error returned by the API (has status_code)
     AuthenticationError, # 401/403 - invalid or missing API key
+    ConflictError,       # 409 - conflicts with the current state
     RateLimitError,      # 429 - rate limit exceeded (has retry_after)
     NotFoundError,       # 404 - job/batch/resource not found
     ValidationError,     # 400 - invalid request parameters
@@ -79,5 +80,6 @@ __all__ = [
     "AuthenticationError",
     "RateLimitError",
     "NotFoundError",
+    "ConflictError",
     "ValidationError",
 ]

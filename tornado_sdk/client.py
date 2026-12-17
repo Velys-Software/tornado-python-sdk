@@ -6,7 +6,8 @@ with the Tornado Video Downloader API. It supports:
 
 - **Async methods** (default): ``create_job``, ``get_job``, ``wait_for_job``, etc.
 - **Sync wrappers**: ``sync_create_job``, ``sync_get_job``, ``sync_wait_for_job``, etc.
-- **Auto-retry**: Configurable retry with exponential backoff on 429 and 5xx errors.
+- **Auto-retry**: retries only what the API's error policy marks retryable
+  (``_should_retry``), waiting as ``_retry_delay`` decides.
 - **Connection pooling**: Reuses HTTP connections via httpx for performance.
 
 Usage:
@@ -32,6 +33,7 @@ import httpx
 
 from tornado_sdk.exceptions import (
     AuthenticationError,
+    ConflictError,
     NotFoundError,
     RateLimitError,
     TornadoAPIError,
@@ -54,6 +56,93 @@ from tornado_sdk.models import (
 )
 
 
+# Retry policy by error code, copied from the API's error_retry_policy.json
+# (vendored in tests/fixtures/; test_retry_policy.py checks both sets against it).
+# Never retried, whatever the status: e.g. job_creation_unavailable (the job may
+# exist: check GET /jobs) or monthly_job_limit_reached (lasts until the reset).
+_NEVER_RETRIED_CODES = frozenset(
+    {
+        "batch_data_missing",
+        "cancel_loop_detected",
+        "file_ownership_unverifiable",
+        "job_creation_unavailable",
+        "monthly_job_limit_reached",
+    }
+)
+# Every 5xx code the API's retry policy marks as retried (derived from its retry
+# fixture by tests/test_retry_policy.py). On a POST only a 5xx with one of these
+# codes is retried: the API names the one case where a new job may exist
+# (job_creation_unavailable, never retried), while a 5xx without a known code
+# (proxy page, lost reply) could hide one. Resending a code here is safe because
+# the API skips what is done (batch_partially_started, storage_delete_failed),
+# not because nothing was written.
+_RETRIED_5XX_CODES = frozenset(
+    {
+        "batch_partially_started",
+        "billing_status_unavailable",
+        "credential_encryption_unavailable",
+        "internal_error",
+        "marketplace_unavailable",
+        "metadata_timeout",
+        "quota_unavailable",
+        "rate_limiter_unavailable",
+        "service_busy",
+        "service_unavailable",
+        "source_timeout",
+        "source_unavailable",
+        "storage_delete_failed",
+        "storage_destination_unavailable",
+        "storage_timeout",
+    }
+)
+
+# The 4xx the API asks to send again after its wait: the same request, with the
+# same idempotency key, gets the earlier request's answer once it is ready.
+_RETRIED_4XX_CODES = frozenset({"idempotency_key_in_progress"})
+
+
+def _resendable(method: str, error: httpx.HTTPError) -> bool:
+    return method.upper() != "POST" or isinstance(error, httpx.ConnectError)
+
+
+def _should_retry(method: str, error: TornadoAPIError) -> bool:
+    if error.code in _NEVER_RETRIED_CODES:
+        return False
+    if error.status_code == 429 or error.code in _RETRIED_4XX_CODES:
+        return True
+    if error.status_code >= 500:
+        return method.upper() != "POST" or error.code in _RETRIED_5XX_CODES
+    return False
+
+
+def _retry_after(response: httpx.Response, body: dict[str, Any]) -> Optional[int]:
+    """Seconds to wait: ``retry_after`` in the body, else the Retry-After header."""
+    value = body.get("retry_after")
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    try:
+        return int(response.headers["Retry-After"])
+    except (KeyError, ValueError):
+        return None
+
+
+# Longest wait the client sleeps through. Beyond it (``hourly_rate_cap_reached``
+# can ask for an hour) the error is raised at once, so the caller decides.
+_MAX_RETRY_AFTER = 60
+
+
+def _retry_delay(method: str, error: TornadoAPIError, attempt: int) -> Optional[int]:
+    """Seconds to wait before sending again, or None to raise now.
+
+    The API's own wait when it gives one (0 included), else exponential backoff;
+    never a wait longer than ``_MAX_RETRY_AFTER``.
+    """
+    if not _should_retry(method, error):
+        return None
+    wait = error.retry_after if error.retry_after is not None else 2 ** attempt
+    return wait if wait <= _MAX_RETRY_AFTER else None
+
+
 class TornadoClient:
     """Client for the Tornado Video Downloader API.
 
@@ -69,8 +158,8 @@ class TornadoClient:
         api_key: Your API key or Bearer token (depending on auth_mode).
         base_url: API base URL. Default: ``https://api.tornadoapi.io``.
         timeout: HTTP request timeout in seconds. Default: 30.
-        max_retries: Maximum retries on transient errors (429, 5xx).
-            Uses exponential backoff (1s, 2s, 4s, ...). Default: 3.
+        max_retries: Maximum retries of an error the API marks retryable
+            (``_should_retry``); the wait is ``_retry_delay``'s. Default: 3.
         auth_mode: Authentication method: ``"api_key"`` or ``"bearer"``.
             Default: ``"api_key"``.
 
@@ -146,14 +235,11 @@ class TornadoClient:
         json: Optional[dict[str, Any]] = None,
         params: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]:
-        """Execute an async HTTP request with automatic retry on transient errors.
+        """Execute an async HTTP request, sending it again when the API says so.
 
-        Retry strategy:
-            - 429 (Rate Limited): Wait for Retry-After header value, or exponential backoff
-            - 5xx (Server Error): Exponential backoff (2^attempt seconds)
-            - Network errors (httpx.HTTPError): Exponential backoff
-
-        Non-retryable errors (400, 401, 403, 404) are raised immediately.
+        Which errors are sent again is ``_should_retry``'s call, how long to wait
+        is ``_retry_delay``'s, and a network error is sent again only when
+        ``_resendable`` allows it.
         """
         client = await self._get_async_client()
         last_exc: Optional[Exception] = None
@@ -164,24 +250,18 @@ class TornadoClient:
                     method, path, json=json, params=params
                 )
                 return self._handle_response(response)
-            except (RateLimitError, TornadoAPIError) as e:
-                # Retry on rate limit (429) with Retry-After or backoff
-                if isinstance(e, RateLimitError):
-                    wait = e.retry_after or (2 ** attempt)
-                    await asyncio.sleep(wait)
+            except TornadoAPIError as e:
+                # As the API's retry policy allows (_should_retry); the rest at once.
+                delay = _retry_delay(method, e, attempt)
+                if attempt < self.max_retries and delay is not None:
+                    await asyncio.sleep(delay)
                     last_exc = e
                     continue
-                # Retry on server errors (5xx) with backoff
-                if isinstance(e, TornadoAPIError) and e.status_code >= 500:
-                    if attempt < self.max_retries:
-                        await asyncio.sleep(2 ** attempt)
-                        last_exc = e
-                        continue
-                # Non-retryable API errors (400, 401, 403, 404) — raise immediately
                 raise
             except httpx.HTTPError as e:
-                # Network-level errors (timeout, connection refused, etc.)
-                if attempt < self.max_retries:
+                # Network-level errors. A POST is resent only if it never left
+                # (connection refused): after a timeout the job may exist.
+                if attempt < self.max_retries and _resendable(method, e):
                     await asyncio.sleep(2 ** attempt)
                     last_exc = e
                     continue
@@ -208,20 +288,15 @@ class TornadoClient:
             try:
                 response = client.request(method, path, json=json, params=params)
                 return self._handle_response(response)
-            except (RateLimitError, TornadoAPIError) as e:
-                if isinstance(e, RateLimitError):
-                    wait = e.retry_after or (2 ** attempt)
-                    time.sleep(wait)
+            except TornadoAPIError as e:
+                delay = _retry_delay(method, e, attempt)
+                if attempt < self.max_retries and delay is not None:
+                    time.sleep(delay)
                     last_exc = e
                     continue
-                if isinstance(e, TornadoAPIError) and e.status_code >= 500:
-                    if attempt < self.max_retries:
-                        time.sleep(2 ** attempt)
-                        last_exc = e
-                        continue
                 raise
             except httpx.HTTPError as e:
-                if attempt < self.max_retries:
+                if attempt < self.max_retries and _resendable(method, e):
                     time.sleep(2 ** attempt)
                     last_exc = e
                     continue
@@ -240,32 +315,36 @@ class TornadoClient:
         if response.status_code in (200, 201):
             return response.json()
 
-        # Parse error body (API always returns JSON with "error" key)
+        # Error body: {"error": stable code, "message": sentence, ...extras}.
+        # A proxy in front of the API may still answer with plain text.
         try:
             body = response.json()
         except Exception:
-            body = {"error": response.text}
-
-        error_msg = body.get("error", f"HTTP {response.status_code}")
+            body = {}
+        if not isinstance(body, dict):
+            body = {}
+        error_msg = (
+            body.get("message")
+            or body.get("error")
+            or response.text.strip()
+            or f"HTTP {response.status_code}"
+        )
 
         # Map HTTP status codes to specific exception types
         if response.status_code in (401, 403):
             raise AuthenticationError(error_msg, response.status_code, body)
         elif response.status_code == 404:
             raise NotFoundError(error_msg, response.status_code, body)
+        elif response.status_code == 409:
+            raise ConflictError(error_msg, 409, body)
         elif response.status_code == 429:
-            # Extract Retry-After header for rate limit backoff
-            retry_after = None
-            if "Retry-After" in response.headers:
-                try:
-                    retry_after = int(response.headers["Retry-After"])
-                except ValueError:
-                    pass
-            raise RateLimitError(error_msg, 429, body, retry_after)
+            raise RateLimitError(error_msg, 429, body, _retry_after(response, body))
         elif response.status_code == 400:
             raise ValidationError(error_msg, 400, body)
         else:
-            raise TornadoAPIError(error_msg, response.status_code, body)
+            raise TornadoAPIError(
+                error_msg, response.status_code, body, _retry_after(response, body)
+            )
 
     # =========================================================================
     # Connection Lifecycle

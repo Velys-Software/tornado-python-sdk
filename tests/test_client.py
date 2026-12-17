@@ -15,6 +15,8 @@ import respx
 from tornado_sdk import TornadoClient, InlineStorageConfig
 from tornado_sdk.exceptions import (
     AuthenticationError,
+    ConflictError,
+    TornadoAPIError,
     NotFoundError,
     RateLimitError,
     ValidationError,
@@ -311,6 +313,183 @@ async def test_rate_limit_error(client):
         await client.create_job("https://youtube.com/watch?v=abc")
     assert exc_info.value.retry_after == 30
     await client.close()
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_error_exposes_code_message_and_reason(client):
+    """The sentence comes from `message`; the stable code and extras are attributes."""
+    respx.post(f"{BASE_URL}/jobs").mock(
+        return_value=httpx.Response(
+            403,
+            json={
+                "error": "key_paused",
+                "message": "Your free trial has ended. Add a payment method to continue.",
+                "reason": "trial_ended",
+                "billing_url": "https://dash.tornadoapi.io/dashboard/billing",
+            },
+        )
+    )
+    with pytest.raises(AuthenticationError) as exc_info:
+        await client.create_job("https://youtube.com/watch?v=abc")
+    error = exc_info.value
+    assert error.code == "key_paused"
+    assert error.reason == "trial_ended"
+    assert error.message.startswith("Your free trial has ended")
+    assert "key_paused" not in str(error)
+    await client.close()
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_conflict_error(client):
+    """409 raises ConflictError with its code."""
+    respx.post(f"{BASE_URL}/jobs").mock(
+        return_value=httpx.Response(
+            409,
+            json={
+                "error": "idempotency_key_reused",
+                "message": "This x-idempotency-key was already used with a different request. Use a new key for a new request.",
+            },
+        )
+    )
+    with pytest.raises(ConflictError) as exc_info:
+        await client.create_job("https://youtube.com/watch?v=abc")
+    assert exc_info.value.code == "idempotency_key_reused"
+    assert exc_info.value.field is None
+    await client.close()
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_unconfirmed_creation_is_never_retried(monkeypatch):
+    """job_creation_unavailable: the job may exist, so a retry could create it twice."""
+    monkeypatch.setattr("asyncio.sleep", _no_sleep)
+    route = respx.post(f"{BASE_URL}/jobs").mock(
+        return_value=httpx.Response(
+            503,
+            json={"error": "job_creation_unavailable", "message": "Check GET /jobs."},
+        )
+    )
+    retrying = TornadoClient(api_key="test-key", max_retries=3)
+    with pytest.raises(TornadoAPIError) as exc_info:
+        await retrying.create_job("https://youtube.com/watch?v=abc")
+    assert exc_info.value.code == "job_creation_unavailable"
+    assert route.call_count == 1
+    await retrying.close()
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_unavailable_is_retried_after_the_api_wait(monkeypatch):
+    """503 service_unavailable is retried, waiting the body's retry_after."""
+    waits = []
+
+    async def record(seconds):
+        waits.append(seconds)
+
+    monkeypatch.setattr("asyncio.sleep", record)
+    route = respx.get(f"{BASE_URL}/jobs/x").mock(
+        side_effect=[
+            httpx.Response(503, json={"error": "service_unavailable", "message": "Retry.", "retry_after": 0}),
+            httpx.Response(404, json={"error": "job_not_found", "message": "No such job."}),
+        ]
+    )
+    retrying = TornadoClient(api_key="test-key", max_retries=2)
+    with pytest.raises(NotFoundError):
+        await retrying.get_job("x")
+    assert route.call_count == 2
+    assert waits == [0]
+    await retrying.close()
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_a_wait_longer_than_a_minute_is_raised_at_once(monkeypatch):
+    """hourly_rate_cap_reached can ask for an hour: the caller decides, not a sleep."""
+    waits = []
+
+    async def record(seconds):
+        waits.append(seconds)
+
+    monkeypatch.setattr("asyncio.sleep", record)
+    route = respx.post(f"{BASE_URL}/jobs").mock(
+        return_value=httpx.Response(
+            429,
+            json={"error": "hourly_rate_cap_reached", "message": "Wait.", "retry_after": 3600},
+            headers={"Retry-After": "3600"},
+        )
+    )
+    retrying = TornadoClient(api_key="test-key", max_retries=3)
+    with pytest.raises(TornadoAPIError) as exc_info:
+        await retrying.create_job("https://youtube.com/watch?v=abc")
+    assert exc_info.value.code == "hourly_rate_cap_reached"
+    assert route.call_count == 1
+    assert waits == []
+    await retrying.close()
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_an_idempotency_key_in_progress_is_sent_again_after_its_wait(monkeypatch):
+    """409 idempotency_key_in_progress says how long to wait, then answers."""
+    waits = []
+
+    async def record(seconds):
+        waits.append(seconds)
+
+    monkeypatch.setattr("asyncio.sleep", record)
+    route = respx.get(f"{BASE_URL}/jobs/x").mock(
+        side_effect=[
+            httpx.Response(
+                409,
+                json={"error": "idempotency_key_in_progress", "message": "Retry in 2 seconds.", "retry_after": 2},
+            ),
+            httpx.Response(404, json={"error": "job_not_found", "message": "No such job."}),
+        ]
+    )
+    retrying = TornadoClient(api_key="test-key", max_retries=2)
+    with pytest.raises(NotFoundError):
+        await retrying.get_job("x")
+    assert route.call_count == 2
+    assert waits == [2]
+    await retrying.close()
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_plain_text_error_keeps_its_text(client):
+    """A proxy page that is not JSON still gives a readable message."""
+    respx.get(f"{BASE_URL}/jobs/x").mock(return_value=httpx.Response(502, text="Bad gateway"))
+    with pytest.raises(TornadoAPIError) as exc_info:
+        await client.get_job("x")
+    assert exc_info.value.message == "Bad gateway"
+    assert exc_info.value.code is None
+    await client.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "response",
+    [
+        httpx.Response(502, text="Bad gateway"),
+        httpx.Response(429, json={"error": "monthly_job_limit_reached", "message": "Limit reached."}),
+    ],
+)
+async def test_a_post_is_not_resent_after_an_unknown_5xx_or_a_never_code(monkeypatch, response):
+    """A 5xx without a known code may hide a created job; monthly limit lasts until reset."""
+    monkeypatch.setattr("asyncio.sleep", _no_sleep)
+    retrying = TornadoClient(api_key="test-key", max_retries=3)
+    with respx.mock:
+        route = respx.post(f"{BASE_URL}/jobs").mock(return_value=response)
+        with pytest.raises(TornadoAPIError):
+            await retrying.create_job("https://youtube.com/watch?v=abc")
+        assert route.call_count == 1
+    await retrying.close()
+
+
+async def _no_sleep(_seconds):
+    return None
 
 
 # =============================================================================
