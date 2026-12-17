@@ -21,7 +21,7 @@ def test_never_retried_codes_follow_the_policy():
     assert set(_NEVER_RETRIED_CODES) == expected
 
 
-def test_retryable_5xx_codes_follow_the_policy():
+def test_retried_5xx_codes_follow_the_policy():
     expected = {
         p["error"]
         for p in POLICY

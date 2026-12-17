@@ -68,9 +68,9 @@ _NEVER_RETRIED_CODES = frozenset(
         "monthly_job_limit_reached",
     }
 )
-# Every 5xx the API retries by policy (derived from the API's retry fixture by
-# tests/test_retry_policy.py). On a POST only a 5xx with one of these codes is
-# retried: the API names the one case where a new job may exist
+# Every 5xx code the API's retry policy marks as retried (derived from its retry
+# fixture by tests/test_retry_policy.py). On a POST only a 5xx with one of these
+# codes is retried: the API names the one case where a new job may exist
 # (job_creation_unavailable, never retried), while a 5xx without a known code
 # (proxy page, lost reply) could hide one. Resending a code here is safe because
 # the API skips what is done (batch_partially_started, storage_delete_failed),
