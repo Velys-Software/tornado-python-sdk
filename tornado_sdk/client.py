@@ -55,9 +55,54 @@ from tornado_sdk.models import (
 )
 
 
-# The API could not tell whether the job was created: retrying could create it
-# twice. The caller checks GET /jobs instead (see the Errors page).
-_NEVER_RETRIED_CODES = frozenset({"job_creation_unavailable"})
+# Retry policy by error code, copied from the API's error_retry_policy.json
+# (vendored in tests/fixtures/; test_retry_policy.py checks both sets against it).
+# Never retried, whatever the status: e.g. job_creation_unavailable (the job may
+# exist: check GET /jobs) or monthly_job_limit_reached (lasts until the reset).
+_NEVER_RETRIED_CODES = frozenset(
+    {
+        "batch_data_missing",
+        "cancel_loop_detected",
+        "file_ownership_unverifiable",
+        "job_creation_unavailable",
+        "monthly_job_limit_reached",
+    }
+)
+# 5xx the API answers before writing anything: the only 5xx retried on a POST,
+# where a 5xx without a known code (proxy page, lost reply) could hide a new job.
+_RETRYABLE_5XX_CODES = frozenset(
+    {
+        "batch_partially_started",
+        "billing_status_unavailable",
+        "credential_encryption_unavailable",
+        "internal_error",
+        "marketplace_unavailable",
+        "metadata_timeout",
+        "quota_unavailable",
+        "rate_limiter_unavailable",
+        "service_busy",
+        "service_unavailable",
+        "source_timeout",
+        "source_unavailable",
+        "storage_delete_failed",
+        "storage_destination_unavailable",
+        "storage_timeout",
+    }
+)
+
+
+def _resendable(method: str, error: httpx.HTTPError) -> bool:
+    return method.upper() != "POST" or isinstance(error, httpx.ConnectError)
+
+
+def _should_retry(method: str, error: TornadoAPIError) -> bool:
+    if error.code in _NEVER_RETRIED_CODES:
+        return False
+    if error.status_code == 429:
+        return True
+    if error.status_code >= 500:
+        return method.upper() != "POST" or error.code in _RETRYABLE_5XX_CODES
+    return False
 
 
 def _retry_after(response: httpx.Response, body: dict[str, Any]) -> Optional[int]:
@@ -186,25 +231,17 @@ class TornadoClient:
                     method, path, json=json, params=params
                 )
                 return self._handle_response(response)
-            except (RateLimitError, TornadoAPIError) as e:
-                # Retry on rate limit (429) with Retry-After or backoff
-                if isinstance(e, RateLimitError):
-                    if attempt < self.max_retries:
-                        await asyncio.sleep(_wait(e, attempt))
-                        last_exc = e
-                        continue
-                    raise
-                # Retry on server errors (5xx) with backoff
-                if e.status_code >= 500 and e.code not in _NEVER_RETRIED_CODES:
-                    if attempt < self.max_retries:
-                        await asyncio.sleep(_wait(e, attempt))
-                        last_exc = e
-                        continue
-                # Non-retryable API errors (400, 401, 403, 404) — raise immediately
+            except TornadoAPIError as e:
+                # 429 and 5xx, as the API's retry policy allows; the rest at once.
+                if attempt < self.max_retries and _should_retry(method, e):
+                    await asyncio.sleep(_wait(e, attempt))
+                    last_exc = e
+                    continue
                 raise
             except httpx.HTTPError as e:
-                # Network-level errors (timeout, connection refused, etc.)
-                if attempt < self.max_retries:
+                # Network-level errors. A POST is resent only if it never left
+                # (connection refused): after a timeout the job may exist.
+                if attempt < self.max_retries and _resendable(method, e):
                     await asyncio.sleep(2 ** attempt)
                     last_exc = e
                     continue
@@ -231,21 +268,14 @@ class TornadoClient:
             try:
                 response = client.request(method, path, json=json, params=params)
                 return self._handle_response(response)
-            except (RateLimitError, TornadoAPIError) as e:
-                if isinstance(e, RateLimitError):
-                    if attempt < self.max_retries:
-                        time.sleep(_wait(e, attempt))
-                        last_exc = e
-                        continue
-                    raise
-                if e.status_code >= 500 and e.code not in _NEVER_RETRIED_CODES:
-                    if attempt < self.max_retries:
-                        time.sleep(_wait(e, attempt))
-                        last_exc = e
-                        continue
+            except TornadoAPIError as e:
+                if attempt < self.max_retries and _should_retry(method, e):
+                    time.sleep(_wait(e, attempt))
+                    last_exc = e
+                    continue
                 raise
             except httpx.HTTPError as e:
-                if attempt < self.max_retries:
+                if attempt < self.max_retries and _resendable(method, e):
                     time.sleep(2 ** attempt)
                     last_exc = e
                     continue

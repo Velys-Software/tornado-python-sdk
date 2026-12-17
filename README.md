@@ -262,8 +262,10 @@ except RateLimitError as e:
 ```
 
 The client retries `429` and `5xx` on its own, waiting `retry_after` when the API gives it.
-It never retries `job_creation_unavailable`: the job may have been created, so check
-`GET /jobs` before sending it again.
+It follows the API's retry policy: it never retries `monthly_job_limit_reached`,
+`cancel_loop_detected` or `job_creation_unavailable` (the job may have been created, so
+check `GET /jobs` before sending it again). A `POST` is resent only after a `5xx` the API
+answers before writing anything, or when the connection was refused.
 
 ## Authentication
 

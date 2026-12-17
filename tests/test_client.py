@@ -343,17 +343,20 @@ async def test_error_exposes_code_message_and_reason(client):
 @respx.mock
 @pytest.mark.asyncio
 async def test_conflict_error(client):
-    """409 raises ConflictError, with the field the API names."""
+    """409 raises ConflictError with its code."""
     respx.post(f"{BASE_URL}/jobs").mock(
         return_value=httpx.Response(
             409,
-            json={"error": "idempotency_key_reused", "message": "Use a new key.", "field": "x-idempotency-key"},
+            json={
+                "error": "idempotency_key_reused",
+                "message": "This x-idempotency-key was already used with a different request. Use a new key for a new request.",
+            },
         )
     )
     with pytest.raises(ConflictError) as exc_info:
         await client.create_job("https://youtube.com/watch?v=abc")
     assert exc_info.value.code == "idempotency_key_reused"
-    assert exc_info.value.field == "x-idempotency-key"
+    assert exc_info.value.field is None
     await client.close()
 
 
@@ -410,6 +413,26 @@ async def test_plain_text_error_keeps_its_text(client):
     assert exc_info.value.message == "Bad gateway"
     assert exc_info.value.code is None
     await client.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "response",
+    [
+        httpx.Response(502, text="Bad gateway"),
+        httpx.Response(429, json={"error": "monthly_job_limit_reached", "message": "Limit reached."}),
+    ],
+)
+async def test_a_post_is_not_resent_after_an_unknown_5xx_or_a_never_code(monkeypatch, response):
+    """A 5xx without a known code may hide a created job; monthly limit lasts until reset."""
+    monkeypatch.setattr("asyncio.sleep", _no_sleep)
+    retrying = TornadoClient(api_key="test-key", max_retries=3)
+    with respx.mock:
+        route = respx.post(f"{BASE_URL}/jobs").mock(return_value=response)
+        with pytest.raises(TornadoAPIError):
+            await retrying.create_job("https://youtube.com/watch?v=abc")
+        assert route.call_count == 1
+    await retrying.close()
 
 
 async def _no_sleep(_seconds):
