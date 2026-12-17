@@ -29,7 +29,7 @@ Relevés sur `main` le 2026-12-05. Univers : `live` actif, `leftover` résiduel,
 | metadata | Métadonnées d'une URL | live | `tornado_sdk/client.py:669`, `tornado_sdk/models.py:525` |
 | usage | Consommation du compte | live | `tornado_sdk/client.py:688`, `tornado_sdk/models.py:565` |
 | storage | Destination de stockage portée par le job ou par le compte | live | `tornado_sdk/models.py:800`, `tornado_sdk/client.py:701` |
-| errors | Hiérarchie des erreurs par statut HTTP | live | `tornado_sdk/exceptions.py:21`, `:33` |
+| errors | Hiérarchie des erreurs par statut HTTP ; `code` (champ `error` du corps), `message`, `field`, `reason`, `retry_after` ; `job_creation_unavailable` jamais relancé | live | `tornado_sdk/exceptions.py:26`, `:38`, `tornado_sdk/client.py` (`_handle_response`) |
 | retry | Nouvelles tentatives sur 429 et 5xx | live | `tornado_sdk/client.py:141` |
 | sync-api | Variantes synchrones des méthodes | live | `tornado_sdk/client.py:821` |
 | webhook | Absent : ce SDK ne vérifie pas les webhooks | ghost | — |

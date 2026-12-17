@@ -15,6 +15,8 @@ import respx
 from tornado_sdk import TornadoClient, InlineStorageConfig
 from tornado_sdk.exceptions import (
     AuthenticationError,
+    ConflictError,
+    TornadoAPIError,
     NotFoundError,
     RateLimitError,
     ValidationError,
@@ -311,6 +313,107 @@ async def test_rate_limit_error(client):
         await client.create_job("https://youtube.com/watch?v=abc")
     assert exc_info.value.retry_after == 30
     await client.close()
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_error_exposes_code_message_and_reason(client):
+    """The sentence comes from `message`; the stable code and extras are attributes."""
+    respx.post(f"{BASE_URL}/jobs").mock(
+        return_value=httpx.Response(
+            403,
+            json={
+                "error": "key_paused",
+                "message": "Your free trial has ended. Add a payment method to continue.",
+                "reason": "trial_ended",
+                "billing_url": "https://dash.tornadoapi.io/dashboard/billing",
+            },
+        )
+    )
+    with pytest.raises(AuthenticationError) as exc_info:
+        await client.create_job("https://youtube.com/watch?v=abc")
+    error = exc_info.value
+    assert error.code == "key_paused"
+    assert error.reason == "trial_ended"
+    assert error.message.startswith("Your free trial has ended")
+    assert "key_paused" not in str(error)
+    await client.close()
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_conflict_error(client):
+    """409 raises ConflictError, with the field the API names."""
+    respx.post(f"{BASE_URL}/jobs").mock(
+        return_value=httpx.Response(
+            409,
+            json={"error": "idempotency_key_reused", "message": "Use a new key.", "field": "x-idempotency-key"},
+        )
+    )
+    with pytest.raises(ConflictError) as exc_info:
+        await client.create_job("https://youtube.com/watch?v=abc")
+    assert exc_info.value.code == "idempotency_key_reused"
+    assert exc_info.value.field == "x-idempotency-key"
+    await client.close()
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_unconfirmed_creation_is_never_retried(monkeypatch):
+    """job_creation_unavailable: the job may exist, so a retry could create it twice."""
+    monkeypatch.setattr("asyncio.sleep", _no_sleep)
+    route = respx.post(f"{BASE_URL}/jobs").mock(
+        return_value=httpx.Response(
+            503,
+            json={"error": "job_creation_unavailable", "message": "Check GET /jobs."},
+        )
+    )
+    retrying = TornadoClient(api_key="test-key", max_retries=3)
+    with pytest.raises(TornadoAPIError) as exc_info:
+        await retrying.create_job("https://youtube.com/watch?v=abc")
+    assert exc_info.value.code == "job_creation_unavailable"
+    assert route.call_count == 1
+    await retrying.close()
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_unavailable_is_retried_after_the_api_wait(monkeypatch):
+    """503 service_unavailable is retried, waiting the body's retry_after."""
+    waits = []
+
+    async def record(seconds):
+        waits.append(seconds)
+
+    monkeypatch.setattr("asyncio.sleep", record)
+    route = respx.get(f"{BASE_URL}/jobs/x").mock(
+        side_effect=[
+            httpx.Response(503, json={"error": "service_unavailable", "message": "Retry.", "retry_after": 0}),
+            httpx.Response(404, json={"error": "job_not_found", "message": "No such job."}),
+        ]
+    )
+    retrying = TornadoClient(api_key="test-key", max_retries=2)
+    with pytest.raises(NotFoundError):
+        await retrying.get_job("x")
+    assert route.call_count == 2
+    assert waits == [0]
+    await retrying.close()
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_plain_text_error_keeps_its_text(client):
+    """A proxy page that is not JSON still gives a readable message."""
+    respx.get(f"{BASE_URL}/jobs/x").mock(return_value=httpx.Response(502, text="Bad gateway"))
+    with pytest.raises(TornadoAPIError) as exc_info:
+        await client.get_job("x")
+    assert exc_info.value.message == "Bad gateway"
+    assert exc_info.value.code is None
+    await client.close()
+
+
+async def _no_sleep(_seconds):
+    return None
 
 
 # =============================================================================

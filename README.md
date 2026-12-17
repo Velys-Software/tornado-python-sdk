@@ -233,11 +233,17 @@ print(f"Storage: {usage.storage_usage_gb:.2f} GB")
 
 ## Error Handling
 
+Every API error has a stable code in `e.code` (branch on it) and a sentence for people in
+`e.message`. Some carry more: `e.field` (the request field at fault), `e.reason` (why a key is
+paused) and `e.retry_after` (seconds). The list of codes:
+https://docs.tornadoapi.io/api-reference/errors
+
 ```python
 from tornado_sdk.exceptions import (
-    AuthenticationError,  # 401/403 — invalid or missing API key
+    AuthenticationError,  # 401/403 — key missing, invalid or paused
     RateLimitError,       # 429 — rate limit exceeded (has retry_after)
     NotFoundError,        # 404 — job/batch not found
+    ConflictError,        # 409 — conflicts with the current state
     ValidationError,      # 400 — invalid request parameters
     TornadoAPIError,      # Other HTTP errors
 )
@@ -246,11 +252,18 @@ try:
     job = await client.get_job("invalid-id")
 except NotFoundError:
     print("Job not found")
-except AuthenticationError:
-    print("Invalid API key")
+except AuthenticationError as e:
+    if e.code == "key_paused":
+        print(f"Key paused ({e.reason}): {e.message}")
+    else:
+        print(e.message)
 except RateLimitError as e:
     print(f"Rate limited, retry after {e.retry_after}s")
 ```
+
+The client retries `429` and `5xx` on its own, waiting `retry_after` when the API gives it.
+It never retries `job_creation_unavailable`: the job may have been created, so check
+`GET /jobs` before sending it again.
 
 ## Authentication
 

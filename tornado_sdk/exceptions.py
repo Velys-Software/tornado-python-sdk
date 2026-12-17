@@ -10,7 +10,12 @@ Hierarchy:
         ├── AuthenticationError  (401, 403)
         ├── RateLimitError       (429, has retry_after)
         ├── NotFoundError        (404)
+        ├── ConflictError        (409)
         └── ValidationError      (400)
+
+Every API error body has the form ``{"error": code, "message": sentence, ...}``:
+``code`` is stable (branch on it), ``message`` is for people. The list of codes
+is at https://docs.tornadoapi.io/api-reference/errors.
 """
 
 from __future__ import annotations
@@ -36,6 +41,11 @@ class TornadoAPIError(TornadoError):
     Attributes:
         status_code: HTTP status code (e.g., 400, 401, 404, 429, 500).
         response_body: Parsed JSON response body from the API.
+        code: Stable error code from the body's ``error`` field
+            (e.g. ``"key_paused"``), or None when the body has none.
+        field: The request field at fault, when the API names one.
+        reason: Why a key is paused (``"trial_ended"``...), for ``key_paused``.
+        retry_after: Seconds to wait before retrying, when the API says so.
     """
 
     def __init__(
@@ -43,9 +53,19 @@ class TornadoAPIError(TornadoError):
         message: str,
         status_code: int,
         response_body: Optional[dict[str, Any]] = None,
+        retry_after: Optional[int] = None,
     ) -> None:
         self.status_code = status_code
         self.response_body = response_body or {}
+        if retry_after is None:
+            body_wait = self.response_body.get("retry_after")
+            if isinstance(body_wait, int) and not isinstance(body_wait, bool):
+                retry_after = body_wait
+        self.retry_after: Optional[int] = retry_after
+        code = self.response_body.get("error")
+        self.code: Optional[str] = code if isinstance(code, str) else None
+        self.field: Optional[str] = self.response_body.get("field")
+        self.reason: Optional[str] = self.response_body.get("reason")
         super().__init__(message)
 
     def __str__(self) -> str:
@@ -77,7 +97,8 @@ class RateLimitError(TornadoAPIError):
     automatically when max_retries > 0.
 
     Attributes:
-        retry_after: Suggested wait time in seconds (from Retry-After header).
+        retry_after: Suggested wait time in seconds (``retry_after`` in the
+            body, else the Retry-After header).
     """
 
     def __init__(
@@ -87,8 +108,7 @@ class RateLimitError(TornadoAPIError):
         response_body: Optional[dict[str, Any]] = None,
         retry_after: Optional[int] = None,
     ) -> None:
-        self.retry_after = retry_after
-        super().__init__(message, status_code, response_body)
+        super().__init__(message, status_code, response_body, retry_after)
 
 
 class NotFoundError(TornadoAPIError):
@@ -102,6 +122,23 @@ class NotFoundError(TornadoAPIError):
         self,
         message: str = "Resource not found",
         status_code: int = 404,
+        response_body: Optional[dict[str, Any]] = None,
+    ) -> None:
+        super().__init__(message, status_code, response_body)
+
+
+class ConflictError(TornadoAPIError):
+    """Raised when the request conflicts with the current state.
+
+    HTTP status: 409 (Conflict).
+    Common causes: idempotency key still in progress or reused with another
+    request, batch already started. ``code`` says which.
+    """
+
+    def __init__(
+        self,
+        message: str = "Conflict with the current state",
+        status_code: int = 409,
         response_body: Optional[dict[str, Any]] = None,
     ) -> None:
         super().__init__(message, status_code, response_body)
