@@ -234,14 +234,13 @@ class TornadoClient:
         json: Optional[dict[str, Any]] = None,
         params: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]:
-        """Execute an async HTTP request with automatic retry on transient errors.
+        """Execute an async HTTP request, sending it again when the API says so.
 
-        Retry strategy:
-            - 429 (Rate Limited): Wait for Retry-After header value, or exponential backoff
-            - 5xx (Server Error): Exponential backoff (2^attempt seconds)
-            - Network errors (httpx.HTTPError): Exponential backoff
-
-        Non-retryable errors (400, 401, 403, 404) are raised immediately.
+        Which errors are sent again follows the API's retry policy
+        (``_should_retry``), and how long to wait follows ``_retry_delay``: the
+        API's own wait when it gives one, else exponential backoff, and the error
+        is raised at once when the wait would be too long. A network error is
+        sent again only if the request may not have reached the API (``_resendable``).
         """
         client = await self._get_async_client()
         last_exc: Optional[Exception] = None
@@ -253,7 +252,7 @@ class TornadoClient:
                 )
                 return self._handle_response(response)
             except TornadoAPIError as e:
-                # 429 and 5xx, as the API's retry policy allows; the rest at once.
+                # As the API's retry policy allows (_should_retry); the rest at once.
                 delay = _retry_delay(method, e, attempt)
                 if attempt < self.max_retries and delay is not None:
                     await asyncio.sleep(delay)
