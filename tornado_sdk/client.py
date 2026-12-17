@@ -6,7 +6,8 @@ with the Tornado Video Downloader API. It supports:
 
 - **Async methods** (default): ``create_job``, ``get_job``, ``wait_for_job``, etc.
 - **Sync wrappers**: ``sync_create_job``, ``sync_get_job``, ``sync_wait_for_job``, etc.
-- **Auto-retry**: Configurable retry with exponential backoff on 429 and 5xx errors.
+- **Auto-retry**: retries only what the API's error policy marks retryable
+  (``_should_retry``), waiting as ``_retry_delay`` decides.
 - **Connection pooling**: Reuses HTTP connections via httpx for performance.
 
 Usage:
@@ -157,8 +158,8 @@ class TornadoClient:
         api_key: Your API key or Bearer token (depending on auth_mode).
         base_url: API base URL. Default: ``https://api.tornadoapi.io``.
         timeout: HTTP request timeout in seconds. Default: 30.
-        max_retries: Maximum retries on transient errors (429, 5xx).
-            Uses exponential backoff (1s, 2s, 4s, ...). Default: 3.
+        max_retries: Maximum retries of an error the API marks retryable
+            (``_should_retry``); the wait is ``_retry_delay``'s. Default: 3.
         auth_mode: Authentication method: ``"api_key"`` or ``"bearer"``.
             Default: ``"api_key"``.
 
@@ -236,11 +237,9 @@ class TornadoClient:
     ) -> dict[str, Any]:
         """Execute an async HTTP request, sending it again when the API says so.
 
-        Which errors are sent again follows the API's retry policy
-        (``_should_retry``), and how long to wait follows ``_retry_delay``: the
-        API's own wait when it gives one, else exponential backoff, and the error
-        is raised at once when the wait would be too long. A network error is
-        sent again only if the request may not have reached the API (``_resendable``).
+        Which errors are sent again is ``_should_retry``'s call, how long to wait
+        is ``_retry_delay``'s, and a network error is sent again only when
+        ``_resendable`` allows it.
         """
         client = await self._get_async_client()
         last_exc: Optional[Exception] = None

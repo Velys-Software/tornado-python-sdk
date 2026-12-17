@@ -84,7 +84,7 @@ print(f"Download URL: {job.s3_url}")
 - **Live Stream Recording** — Record YouTube and Twitch live streams
 - **Subtitle Downloads** — Extract subtitles alongside video files
 - **Metadata Extraction** — Get video info (title, duration, resolution) without downloading
-- **Auto-Retry** — Automatic retry with exponential backoff on rate limits (429) and server errors (5xx)
+- **Auto-Retry** — Retries only the errors the API documents as retryable, and waits as long as the API asks
 - **Type-Safe** — Full type hints and dataclass models
 - **Webhooks** — Completion, progress, and failure notifications
 - **Slack Notifications** — Get alerted on job failures via Slack webhooks

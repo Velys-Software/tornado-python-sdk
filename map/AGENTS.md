@@ -30,7 +30,7 @@ Relevés sur `main` le 2026-12-05. Univers : `live` actif, `leftover` résiduel,
 | usage | Consommation du compte | live | `tornado_sdk/client.py:688`, `tornado_sdk/models.py:565` |
 | storage | Destination de stockage portée par le job ou par le compte | live | `tornado_sdk/models.py:800`, `tornado_sdk/client.py:701` |
 | errors | Hiérarchie des erreurs par statut HTTP ; `code` (champ `error` du corps), `message`, `field`, `reason`, `retry_after` ; relances selon la politique de l'API (copie `tests/fixtures/error_retry_policy.json`, `_should_retry`) | live | `tornado_sdk/exceptions.py:26`, `:38`, `tornado_sdk/client.py` (`_handle_response`) |
-| retry | Nouvelles tentatives sur 429 et 5xx | live | `tornado_sdk/client.py:141` |
+| retry | Nouvelles tentatives selon la politique d'erreurs de l'API | live | `tornado_sdk/client.py` (`_should_retry`, `_retry_delay`) |
 | sync-api | Variantes synchrones des méthodes | live | `tornado_sdk/client.py:821` |
 | webhook | Absent : ce SDK ne vérifie pas les webhooks | ghost | — |
 

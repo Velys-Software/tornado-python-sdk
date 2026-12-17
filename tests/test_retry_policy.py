@@ -37,3 +37,14 @@ def test_retried_4xx_codes_follow_the_policy():
         if p["retry"] != "no" and all(400 <= s < 500 and s != 429 for s in p["status"])
     }
     assert set(_RETRIED_4XX_CODES) == expected
+
+
+def test_no_text_restates_the_retry_rules():
+    """The rules live in ``_should_retry`` and ``_retry_delay``; a sentence that
+    restates them ("429 and 5xx", "1s, 2s, 4s") goes stale when the policy moves."""
+    root = Path(__file__).parent.parent
+    stale = ("429 and 5xx", "429, 5xx", "(429)", "(5xx)", "1s, 2s, 4s")
+    for path in [root / "README.md", *sorted((root / "tornado_sdk").glob("*.py"))]:
+        text = path.read_text()
+        for phrase in stale:
+            assert phrase not in text, f"{path.name} restates the retry rules: {phrase!r}"
