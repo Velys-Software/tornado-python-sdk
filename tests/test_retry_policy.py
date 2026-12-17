@@ -48,3 +48,14 @@ def test_no_text_restates_the_retry_rules():
         text = path.read_text()
         for phrase in stale:
             assert phrase not in text, f"{path.name} restates the retry rules: {phrase!r}"
+
+
+def test_the_readme_points_to_the_retry_policy_without_restating_it():
+    """A new paraphrase of the rules would go stale like the old one: the README
+    line is this one exactly."""
+    readme = (Path(__file__).parent.parent / "README.md").read_text()
+    line = next(l for l in readme.splitlines() if l.startswith("- **Auto-Retry**"))
+    assert line == (
+        "- **Auto-Retry** — Retries follow the API's "
+        "[error retry policy](https://docs.tornadoapi.io/api-reference/errors)"
+    )

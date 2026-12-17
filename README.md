@@ -84,7 +84,7 @@ print(f"Download URL: {job.s3_url}")
 - **Live Stream Recording** — Record YouTube and Twitch live streams
 - **Subtitle Downloads** — Extract subtitles alongside video files
 - **Metadata Extraction** — Get video info (title, duration, resolution) without downloading
-- **Auto-Retry** — Retries only the errors the API documents as retryable, and waits as long as the API asks
+- **Auto-Retry** — Retries follow the API's [error retry policy](https://docs.tornadoapi.io/api-reference/errors)
 - **Type-Safe** — Full type hints and dataclass models
 - **Webhooks** — Completion, progress, and failure notifications
 - **Slack Notifications** — Get alerted on job failures via Slack webhooks
