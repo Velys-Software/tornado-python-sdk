@@ -130,10 +130,13 @@ def test_job_statuses():
         assert job.status == JobStatus(status_val)
 
 
-def test_job_unknown_status_defaults():
-    """Unknown status values from a newer API version should default to Pending."""
-    job = Job.from_dict({"id": "x", "url": "u", "status": "SomethingNew"})
-    assert job.status == JobStatus.PENDING
+@pytest.mark.parametrize("fields", [{"status": "SomethingNew"}, {"status": None}, {}])
+def test_job_unknown_status_is_not_read_as_pending(fields):
+    """An unknown status keeps its text and is neither running nor final."""
+    job = Job.from_dict({"id": "x", "url": "u", **fields})
+    assert job.status is JobStatus.UNKNOWN
+    assert job.raw_status == fields.get("status")
+    assert not (job.is_terminal or job.is_completed or job.is_failed or job.is_cancelled)
 
 
 # =============================================================================

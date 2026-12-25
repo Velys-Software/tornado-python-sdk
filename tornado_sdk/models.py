@@ -7,7 +7,8 @@ provides a ``to_dict()`` method for serialization (request models) or a
 
 Models are grouped into:
     - Request models: CreateJobRequest, CreateBulkRequest, BulkJobItem
-    - Response models: Job, BatchJob, MetadataResponse, UsageResponse
+    - Response models: Job, CreationResponse, BatchJob, MetadataResponse, UsageResponse
+    - Received JSON: ContentNotice, ClipFile, JobCompletedWebhook
     - Storage configs: S3StorageConfig, BlobStorageConfig, GcsStorageConfig,
       OssStorageConfig, SlackWebhookConfig, InlineStorageConfig
 """
@@ -16,7 +17,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Optional
+from typing import Any, Optional, TypedDict
 
 
 # =============================================================================
@@ -42,6 +43,7 @@ class JobStatus(str, Enum):
     SKIPPED = "Skipped"           # Final: deliberately not processed
     CANCELLED = "Cancelled"       # Final: cancelled by user via DELETE /jobs/:id
     CANCELLED_BY_ADMIN = "CancelledByAdmin"  # Final: cancelled by an operator
+    UNKNOWN = "Unknown"           # Added to the API after this version: see Job.raw_status
 
 
 _TERMINAL_STATUSES = frozenset(
@@ -54,6 +56,8 @@ _TERMINAL_STATUSES = frozenset(
         JobStatus.CANCELLED_BY_ADMIN,
     }
 )
+
+BATCH_STATUSES = frozenset({"paused", "processing", "completed", "finished", "failed"})
 
 
 # =============================================================================
@@ -314,6 +318,143 @@ class CreateBulkRequest:
 # =============================================================================
 
 
+class _ContentNoticeFields(TypedDict):
+    code: str                       # "beginning_unavailable"
+    message: str                    # For humans: read the other fields instead
+    estimated_start_seconds: float  # Estimated position in the video where the file starts
+    first_served_segment: int       # First segment available at the source
+
+
+class ContentNotice(_ContentNoticeFields, total=False):
+    """Why a completed file does not start at the beginning of the video.
+
+    The last two keys are present only if the source served just the end of a
+    live replay.
+    """
+
+    delivered_seconds: float      # Measured duration of the file
+    source_duration_seconds: int  # Duration announced by the source
+
+
+class ClipFile(TypedDict):
+    """One excerpt of a job that asked for several clips."""
+
+    clip_start: str
+    clip_end: str
+    s3_key: str
+    s3_url: Optional[str]
+    file_size: int
+
+
+class JobCompletedWebhook(TypedDict, total=False):
+    """JSON body of the ``job_completed`` webhook, to annotate your handler with."""
+
+    type: str
+    job_id: str
+    status: str
+    url: str
+    key: str
+    s3_url: Optional[str]
+    folder: Optional[str]
+    title: Optional[str]
+    description: Optional[str]
+    release_date: Optional[str]
+    channel: Optional[str]
+    subtitle_key: Optional[str]
+    subtitle_url: Optional[str]
+    thumbnail_key: Optional[str]
+    thumbnail_url: Optional[str]
+    content_notice: ContentNotice  # Only if the file lacks the start of the video
+    clip_files: list[ClipFile]     # Only if the job asked for several clips
+
+
+class CreationResponse(dict[str, Any]):
+    """Answer of the API to a creation: a plain dict, with its documented keys typed.
+
+    A key that the API did not send reads as None, or as an empty list.
+    """
+
+    @property
+    def job_id(self) -> Optional[str]:
+        """New job (single video, or retry)."""
+        return self.get("job_id")
+
+    @property
+    def batch_id(self) -> Optional[str]:
+        """Batch, if several jobs were created."""
+        return self.get("batch_id")
+
+    @property
+    def reencoding_notice(self) -> Optional[str]:
+        """Set if the file will be delivered without the re-encoding asked for."""
+        return self.get("reencoding_notice")
+
+    @property
+    def total_episodes(self) -> Optional[int]:
+        """Show: number of episodes."""
+        return self.get("total_episodes")
+
+    @property
+    def paused(self) -> Optional[bool]:
+        """Show: True if the batch waits for ``start_batch()``."""
+        return self.get("paused")
+
+    @property
+    def episodes(self) -> list[dict[str, Any]]:
+        """Show: ``job_id``, ``url`` and ``title`` of each episode."""
+        return self.get("episodes") or []
+
+    @property
+    def episode_jobs(self) -> list[str]:
+        """Show: job IDs."""
+        return self.get("episode_jobs") or []
+
+    @property
+    def total_videos(self) -> Optional[int]:
+        """Playlist or channel: number of videos."""
+        return self.get("total_videos")
+
+    @property
+    def video_jobs(self) -> list[str]:
+        """Playlist or channel: job IDs."""
+        return self.get("video_jobs") or []
+
+    @property
+    def channel_id(self) -> Optional[str]:
+        """Channel: its ID."""
+        return self.get("channel_id")
+
+    @property
+    def playlist_id(self) -> Optional[str]:
+        """Channel: ID of the playlist of its uploads."""
+        return self.get("playlist_id")
+
+    @property
+    def total_jobs(self) -> Optional[int]:
+        """Bulk: number of jobs accepted."""
+        return self.get("total_jobs")
+
+    @property
+    def job_ids(self) -> list[str]:
+        """Bulk: job IDs, in the order of the accepted items."""
+        return self.get("job_ids") or []
+
+    @property
+    def rejected_jobs(self) -> list[int]:
+        """Bulk: positions (from 0) of the items to send again."""
+        return self.get("rejected_jobs") or []
+
+    @property
+    def original_job_id(self) -> Optional[str]:
+        """Retry: the job that was retried."""
+        return self.get("original_job_id")
+
+    @property
+    def message(self) -> Optional[str]:
+        """Retry: outcome, for humans."""
+        return self.get("message")
+
+
 @dataclass
 class Job:
     """Represents a download job returned by GET /jobs/:id or GET /jobs.
@@ -324,7 +465,8 @@ class Job:
     Key properties:
         - ``is_completed``: True if status == Completed
         - ``is_failed``: True if status == Failed
-        - ``is_terminal``: True if the job won't change state anymore
+        - ``is_terminal``: True if the job won't change state anymore.
+          In a polling loop of your own, stop on ``JobStatus.UNKNOWN`` too.
         - ``s3_url``: Download URL for the output file (available when completed)
     """
 
@@ -397,20 +539,26 @@ class Job:
     # -- More output fields ---------------------------------------------------
     thumbnail_url: Optional[str] = None            # Presigned URL for the thumbnail (if requested)
     s3_key: Optional[str] = None                   # Object key: list_jobs() gives it instead of s3_url
-    content_notice: Optional[dict[str, Any]] = None  # Set if the file lacks the start of the video
+    content_notice: Optional[ContentNotice] = None  # Set if the file lacks the start of the video
+    reencoding_notice: Optional[str] = None        # Set if delivered without the re-encoding asked for
+    clip_files: list[ClipFile] = field(default_factory=list)  # One per clip, if several were asked for
+    failure_kind: Optional[str] = None             # Class of the failure (e.g. "geo_blocked"), if known
+    failure: Optional[dict[str, Any]] = None       # Details of that failure
+    webhook_attempts: Optional[int] = None         # Deliveries attempted for the outcome webhook
+    webhook_last_error: Optional[str] = None       # Why the last of them failed
+    raw_status: Optional[str] = None               # Status as sent by the API
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Job:
         """Deserialize a job from the API JSON response.
 
-        Handles unknown status values gracefully by defaulting to PENDING.
+        A status added to the API after this version reads as ``JobStatus.UNKNOWN``.
         """
-        status_str = data.get("status", "Pending")
+        raw_status = data.get("status")
         try:
-            status = JobStatus(status_str)
+            status = JobStatus(raw_status)
         except ValueError:
-            # Unknown status value from a newer API version - default to Pending
-            status = JobStatus.PENDING
+            status = JobStatus.UNKNOWN
 
         return cls(
             id=data["id"],
@@ -474,6 +622,13 @@ class Job:
             thumbnail_url=data.get("thumbnail_url"),
             s3_key=data.get("s3_key"),
             content_notice=data.get("content_notice"),
+            reencoding_notice=data.get("reencoding_notice"),
+            clip_files=data.get("clip_files") or [],
+            failure_kind=data.get("failure_kind"),
+            failure=data.get("failure"),
+            webhook_attempts=data.get("webhook_attempts"),
+            webhook_last_error=data.get("webhook_last_error"),
+            raw_status=raw_status,
         )
 
     @property
@@ -497,7 +652,10 @@ class Job:
 
     @property
     def is_terminal(self) -> bool:
-        """True if the job is in a final state and will not change anymore."""
+        """True if the job is in a final state and will not change anymore.
+
+        False for ``JobStatus.UNKNOWN``, which may be final or not.
+        """
         return self.status in _TERMINAL_STATUSES
 
 
@@ -542,7 +700,10 @@ class BatchJob:
 
     @property
     def is_finished(self) -> bool:
-        """True if no episode is left to process, whatever their outcome."""
+        """True if no episode is left to process, whatever their outcome.
+
+        On a status this version does not know, only the counters decide.
+        """
         return self.status in ("completed", "finished", "failed") or (
             0 < self.total_episodes <= self._done_episodes
         )

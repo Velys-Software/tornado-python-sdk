@@ -15,11 +15,37 @@ import pytest
 import respx
 
 from tornado_sdk import TornadoClient
-from tornado_sdk.exceptions import NotFoundError, RateLimitError, TornadoAPIError
+from tornado_sdk.exceptions import (
+    AuthenticationError,
+    NotFoundError,
+    RateLimitError,
+    TornadoAPIError,
+    UnknownStatusError,
+    ValidationError,
+)
 from tornado_sdk.models import BatchJob, Job, JobStatus
 
 BASE_URL = "https://api.tornadoapi.io"
 CREATED = httpx.Response(201, json={"job_id": "j1"})
+CREATIONS = [
+    ("/jobs", "create_job", "https://example.com/v"),
+    ("/jobs/bulk", "create_bulk_jobs", ["https://example.com/v"]),
+    ("/jobs/j1/retry", "retry_job", "j1"),
+]
+
+
+class CutBody(httpx.SyncByteStream, httpx.AsyncByteStream):
+    """A body that fails after the status line has been received."""
+
+    def __init__(self, error):
+        self.error = error
+
+    def __iter__(self):
+        raise self.error
+
+    async def __aiter__(self):
+        raise self.error
+        yield
 
 
 @pytest.fixture
@@ -86,7 +112,10 @@ def test_refused_creation_gets_a_new_key(call, waits):
     assert waits == [0, 5]
 
 
-@pytest.mark.parametrize("lost", [httpx.ReadTimeout("lost"), httpx.Response(502)])
+# A 503 without a wait: the job may exist but the API could not note its answer.
+@pytest.mark.parametrize(
+    "lost", [httpx.ReadTimeout("lost"), httpx.Response(502), httpx.Response(503)]
+)
 @pytest.mark.parametrize(
     "refusal",
     [
@@ -125,6 +154,7 @@ def test_creation_that_never_answers_is_given_up(call, waits):
     with pytest.raises(TornadoAPIError) as raised:
         call("create_job", "https://open.spotify.com/show/x")
     assert raised.value.status_code == 409
+    assert raised.value.maybe_created
     assert 600 <= sum(waits) <= 610
 
 
@@ -136,21 +166,95 @@ def test_two_creations_use_two_keys(call, waits):
     assert len(set(keys(route))) == 2
 
 
+@pytest.mark.parametrize("path, name, argument", CREATIONS[1:])
 @pytest.mark.parametrize(
-    "path, name, argument",
-    [
-        ("/jobs/bulk", "create_bulk_jobs", ["https://example.com/v"]),
-        ("/jobs/j1/retry", "retry_job", "j1"),
-    ],
+    "lost", [httpx.ReadTimeout("lost"), httpx.Response(500), httpx.Response(503)]
 )
-@pytest.mark.parametrize("lost", [httpx.ReadTimeout("lost"), httpx.Response(500)])
 @respx.mock
 def test_creation_without_key_is_not_sent_twice(call, waits, path, name, argument, lost):
     route = respx.post(f"{BASE_URL}{path}").mock(side_effect=[lost, CREATED])
-    with pytest.raises(TornadoAPIError):
+    with pytest.raises(TornadoAPIError) as raised:
         call(name, argument)
+    assert raised.value.maybe_created
     assert route.call_count == 1
     assert waits == []
+
+
+CUTS = [httpx.ReadError("cut"), httpx.ReadTimeout("slow")]
+
+
+@pytest.mark.parametrize("cut", CUTS)
+@respx.mock
+def test_confirmed_creation_is_asked_again_with_its_key(call, waits, cut):
+    route = respx.post(f"{BASE_URL}/jobs").mock(
+        side_effect=[httpx.Response(201, stream=CutBody(cut)), CREATED]
+    )
+    assert call("create_job", "https://example.com/v") == "j1"
+    assert len(set(keys(route))) == 1
+
+
+@respx.mock
+def test_confirmed_creation_whose_id_stays_lost_is_reported(call, waits):
+    respx.post(f"{BASE_URL}/jobs").mock(
+        side_effect=[httpx.Response(201, stream=CutBody(CUTS[0]))] + [httpx.Response(429)] * 3
+    )
+    with pytest.raises(TornadoAPIError, match="created but its ID was lost") as raised:
+        call("create_job", "https://example.com/v")
+    assert raised.value.status_code == 201
+    assert raised.value.maybe_created
+
+
+@pytest.mark.parametrize("path, name, argument", CREATIONS[1:])
+@pytest.mark.parametrize("cut", CUTS)
+@respx.mock
+def test_confirmed_creation_without_key_is_never_sent_again(call, waits, path, name, argument, cut):
+    route = respx.post(f"{BASE_URL}{path}").mock(
+        side_effect=[httpx.Response(201, stream=CutBody(cut)), CREATED]
+    )
+    with pytest.raises(TornadoAPIError, match="created but its ID was lost") as raised:
+        call(name, argument)
+    assert raised.value.status_code == 201
+    assert raised.value.maybe_created
+    assert raised.value.__cause__ is cut
+    assert route.call_count == 1
+
+
+@respx.mock
+def test_cut_answer_to_a_read_is_asked_again(call, waits):
+    cut = httpx.Response(200, stream=CutBody(httpx.ReadError("cut")))
+    respx.get(f"{BASE_URL}/usage").mock(
+        side_effect=[cut, httpx.Response(200, json={"usage_count": 7})]
+    )
+    assert call("get_usage").usage_count == 7
+
+
+@pytest.mark.parametrize(
+    "answers, maybe",
+    [
+        ([httpx.ReadTimeout("lost")] * 4, True),
+        ([httpx.Response(503)] * 4, True),
+        ([httpx.ReadTimeout("lost")] + [httpx.ConnectError("down")] * 3, True),
+        ([httpx.ReadTimeout("lost"), httpx.Response(401)], True),
+        ([httpx.ConnectError("down")] * 4, False),
+        ([httpx.Response(429)] * 4, False),
+        ([httpx.Response(503, headers={"Retry-After": "1"})] * 4, False),
+        ([httpx.Response(400)], False),
+    ],
+)
+@respx.mock
+def test_error_says_if_a_job_may_exist(call, waits, answers, maybe):
+    respx.post(f"{BASE_URL}/jobs").mock(side_effect=answers)
+    with pytest.raises(TornadoAPIError) as raised:
+        call("create_job", "https://example.com/v")
+    assert raised.value.maybe_created is maybe
+
+
+@respx.mock
+def test_only_creations_may_have_created(call, waits):
+    respx.get(f"{BASE_URL}/usage").mock(side_effect=httpx.ReadTimeout("lost"))
+    with pytest.raises(TornadoAPIError) as raised:
+        call("get_usage")
+    assert not raised.value.maybe_created
 
 
 @pytest.mark.parametrize(
@@ -166,6 +270,81 @@ def test_creation_that_never_started_is_sent_again(call, waits, refusal):
     respx.post(f"{BASE_URL}/jobs/bulk").mock(side_effect=[refusal, CREATED])
     assert call("create_bulk_jobs", ["https://example.com/v"]) == {"job_id": "j1"}
     assert waits == [1]
+
+
+# --- Cancellations and deletions whose reply was lost ---------------------------
+
+LOST = [httpx.ReadTimeout("lost"), httpx.Response(500), httpx.Response(503)]
+
+
+@pytest.mark.parametrize("lost", LOST)
+@respx.mock
+def test_cancellation_done_by_a_lost_attempt_is_a_success(call, waits, lost):
+    respx.delete(f"{BASE_URL}/jobs/j1").mock(
+        side_effect=[lost, httpx.Response(429), httpx.Response(400)]
+    )
+    read = respx.get(f"{BASE_URL}/jobs/j1").mock(
+        return_value=httpx.Response(200, json={"id": "j1", "status": "Cancelled"})
+    )
+    result = call("cancel_job", "j1")
+    assert (result["job_id"], result["status"]) == ("j1", "cancelled")
+    assert read.call_count == 1
+
+
+@pytest.mark.parametrize(
+    "read",
+    [
+        httpx.Response(200, json={"id": "j1", "status": "Completed"}),
+        httpx.Response(200, json={"id": "j1", "status": "CancelledByAdmin"}),
+        httpx.Response(404),
+    ],
+)
+@respx.mock
+def test_refused_cancellation_of_another_final_job_is_raised(call, waits, read):
+    respx.delete(f"{BASE_URL}/jobs/j1").mock(
+        side_effect=[httpx.ReadTimeout("lost"), httpx.Response(400, json={"error": "finished"})]
+    )
+    respx.get(f"{BASE_URL}/jobs/j1").mock(return_value=read)
+    with pytest.raises(ValidationError, match="finished"):
+        call("cancel_job", "j1")
+
+
+@pytest.mark.parametrize("before", [[], [httpx.ConnectError("down")], [httpx.Response(429)]])
+@respx.mock
+def test_plain_cancellation_refusal_reads_nothing(call, waits, before):
+    respx.delete(f"{BASE_URL}/jobs/j1").mock(side_effect=[*before, httpx.Response(400)])
+    read = respx.get(f"{BASE_URL}/jobs/j1")
+    with pytest.raises(ValidationError):
+        call("cancel_job", "j1")
+    assert not read.called
+
+
+@pytest.mark.parametrize("lost, status", list(zip(LOST, (0, 500, 503))))
+@respx.mock
+def test_deletion_after_a_lost_attempt_reports_that_attempt(call, waits, lost, status):
+    respx.delete(f"{BASE_URL}/jobs/j1/file").mock(
+        side_effect=[lost, httpx.Response(400, json={"error": "Job has no file to delete"})]
+    )
+    with pytest.raises(TornadoAPIError) as raised:
+        call("delete_job_file", "j1")
+    assert raised.value.status_code == status
+
+
+@respx.mock
+def test_plain_deletion_refusal_is_raised(call, waits):
+    respx.delete(f"{BASE_URL}/jobs/j1/file").mock(return_value=httpx.Response(400))
+    with pytest.raises(ValidationError):
+        call("delete_job_file", "j1")
+
+
+@respx.mock
+def test_error_after_a_lost_attempt_has_it_as_its_cause(call, waits):
+    respx.post(f"{BASE_URL}/jobs").mock(
+        side_effect=[httpx.ReadTimeout("lost"), httpx.Response(401)]
+    )
+    with pytest.raises(AuthenticationError) as raised:
+        call("create_job", "https://example.com/v")
+    assert "lost" in str(raised.value.__cause__)
 
 
 # --- Waits --------------------------------------------------------------------
@@ -221,6 +400,34 @@ def test_wait_for_job_without_a_limit_waits_for_the_end(call, waits):
     for timeout in (None, 0):
         respx.get(f"{BASE_URL}/jobs/j1").mock(side_effect=[running, done])
         assert call("wait_for_job", "j1", timeout=timeout).is_completed
+
+
+@pytest.mark.parametrize("timeout", [None, 60])
+@respx.mock
+def test_wait_for_job_stops_on_an_unknown_status(call, waits, timeout):
+    running = httpx.Response(200, json={"id": "j1", "status": "Processing"})
+    new = httpx.Response(200, json={"id": "j1", "status": "Archived"})
+    done = httpx.Response(200, json={"id": "j1", "status": "Completed"})
+    respx.get(f"{BASE_URL}/jobs/j1").mock(side_effect=[running, new, done])
+    with pytest.raises(UnknownStatusError, match="Job j1.*'Archived'") as raised:
+        call("wait_for_job", "j1", timeout=timeout)
+    assert raised.value.status == "Archived"
+
+
+@respx.mock
+def test_wait_for_batch_stops_on_an_unknown_status(waits):
+    batch = {"id": "b1", "status": "archived", "total_episodes": 2, "completed_episodes": 1}
+    route = respx.get(f"{BASE_URL}/batch/b1")
+    route.mock(
+        side_effect=[httpx.Response(200, json=batch), httpx.Response(200, json={**batch, "status": "finished"})]
+    )
+    client = TornadoClient(api_key="k")
+    with pytest.raises(UnknownStatusError, match="Batch b1.*'archived'"):
+        asyncio.run(client.wait_for_batch("b1"))
+
+    # The counters say that nothing is left, whatever the status means.
+    route.mock(return_value=httpx.Response(200, json={**batch, "completed_episodes": 2}))
+    assert asyncio.run(client.wait_for_batch("b1")).is_finished
 
 
 # --- Final states -------------------------------------------------------------
@@ -370,6 +577,41 @@ def test_two_loops_in_two_threads_never_share_connections(monkeypatch):
         assert get_from_other_thread() is not mine
     finally:
         other.close()
+
+
+def test_each_running_loop_keeps_its_client(monkeypatch):
+    client = TornadoClient(api_key="k")
+    made = []
+    real = httpx.AsyncClient
+
+    def create(**kwargs):
+        made.append(real(**kwargs))
+        return made[-1]
+
+    monkeypatch.setattr("tornado_sdk.client.httpx.AsyncClient", create)
+    turn = threading.Barrier(2, timeout=10)
+
+    async def several_calls():
+        for _ in range(5):
+            turn.wait()
+            await client._get_async_client()
+        turn.wait()  # both loops stay open until the last call
+        await client.close()
+
+    threads = [threading.Thread(target=asyncio.run, args=(several_calls(),)) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert len(made) == 2
+    assert all(each.is_closed for each in made)
+
+
+def test_clients_of_closed_loops_are_dropped():
+    client = TornadoClient(api_key="k")
+    for _ in range(5):
+        asyncio.run(client._get_async_client())
+    assert len(client._async_clients) == 1
 
 
 def test_client_survives_several_event_loops():
