@@ -244,7 +244,7 @@ from tornado_sdk.exceptions import (
 )
 
 try:
-    job = await client.get_job("invalid-id")
+    job = await client.get_job("00000000-0000-0000-0000-000000000000")
 except NotFoundError:
     print("Job not found")
 except AuthenticationError:

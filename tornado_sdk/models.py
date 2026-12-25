@@ -394,6 +394,11 @@ class Job:
     enable_progress_webhook: Optional[bool] = None # Progress webhooks enabled
     marketplace_source: Optional[str] = None       # Marketplace origin (RapidAPI, Apify, etc.)
 
+    # -- More output fields ---------------------------------------------------
+    thumbnail_url: Optional[str] = None            # Presigned URL for the thumbnail (if requested)
+    s3_key: Optional[str] = None                   # Object key: list_jobs() gives it instead of s3_url
+    content_notice: Optional[dict[str, Any]] = None  # Set if the file lacks the start of the video
+
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Job:
         """Deserialize a job from the API JSON response.
@@ -466,6 +471,9 @@ class Job:
             wait_for_video=data.get("wait_for_video"),
             enable_progress_webhook=data.get("enable_progress_webhook"),
             marketplace_source=data.get("marketplace_source"),
+            thumbnail_url=data.get("thumbnail_url"),
+            s3_key=data.get("s3_key"),
+            content_notice=data.get("content_notice"),
         )
 
     @property
@@ -497,8 +505,9 @@ class Job:
 class BatchJob:
     """Represents a batch download returned by GET /batch/:id.
 
-    Batches are created automatically when submitting a Spotify show URL,
-    or manually via POST /jobs/bulk. Each batch contains multiple episode jobs.
+    Batches are created automatically when submitting a Spotify show or YouTube
+    playlist URL. The batch_id of ``create_bulk_jobs()`` only groups its jobs: it
+    has no batch status, follow each of its job_ids instead.
     """
 
     id: str                                        # Batch UUID
@@ -616,6 +625,7 @@ class UsageResponse:
     max_duration_limit_seconds: Optional[int] = None    # Duration cap on this key (seconds)
     max_filesize_limit_bytes: Optional[int] = None      # File size cap on this key (bytes)
     max_filesize_limit_mb: Optional[float] = None       # File size cap in MB
+    billing_error: Optional[str] = None                 # Set if billing info could not be read
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> UsageResponse:
@@ -636,6 +646,7 @@ class UsageResponse:
             max_duration_limit_seconds=data.get("max_duration_limit_seconds"),
             max_filesize_limit_bytes=data.get("max_filesize_limit_bytes"),
             max_filesize_limit_mb=data.get("max_filesize_limit_mb"),
+            billing_error=data.get("billing_error"),
         )
 
 
@@ -667,7 +678,7 @@ class S3StorageConfig:
     bucket: str
     region: str
     access_key: str
-    secret_key: str
+    secret_key: str = field(repr=False)
     folder_prefix: Optional[str] = None
     base_folder: Optional[str] = None
 
@@ -705,8 +716,8 @@ class BlobStorageConfig:
 
     account_name: str
     container: str
-    account_key: Optional[str] = None
-    sas_token: Optional[str] = None
+    account_key: Optional[str] = field(default=None, repr=False)
+    sas_token: Optional[str] = field(default=None, repr=False)
     folder_prefix: Optional[str] = None
     base_folder: Optional[str] = None
 
@@ -743,7 +754,7 @@ class GcsStorageConfig:
 
     project_id: str
     bucket: str
-    service_account_json: str
+    service_account_json: str = field(repr=False)
     folder_prefix: Optional[str] = None
     base_folder: Optional[str] = None
 
@@ -779,7 +790,7 @@ class OssStorageConfig:
     endpoint: str
     bucket: str
     access_key_id: str
-    access_key_secret: str
+    access_key_secret: str = field(repr=False)
     folder_prefix: Optional[str] = None
     base_folder: Optional[str] = None
 
@@ -813,7 +824,7 @@ class SlackWebhookConfig:
             Default: "all".
     """
 
-    webhook_url: str
+    webhook_url: str = field(repr=False)
     notify_level: Optional[str] = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -851,7 +862,8 @@ class InlineStorageConfig:
         >>> storage = InlineStorageConfig.oss(endpoint=..., bucket=..., ...)
     """
 
-    _data: dict[str, Any] = field(default_factory=dict)  # Flat payload with "provider" tag
+    # Flat payload with "provider" tag. It holds credentials: kept out of repr().
+    _data: dict[str, Any] = field(default_factory=dict, repr=False)
 
     @classmethod
     def s3(

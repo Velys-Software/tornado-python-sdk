@@ -49,6 +49,7 @@ from tornado_sdk.models import (
     GcsStorageConfig,
     InlineStorageConfig,
     Job,
+    JobStatus,
     MetadataResponse,
     OssStorageConfig,
     S3StorageConfig,
@@ -59,6 +60,10 @@ from tornado_sdk.models import (
 # Longest wait slept through before a retry. The API can ask for up to an hour
 # (hourly download cap): beyond this the error is raised at once.
 _MAX_RETRY_WAIT = 60.0
+
+# Longest total wait for a creation the API is still working on: a show or a
+# channel can take it several minutes (up to 20,000 videos, 20 ms each).
+_MAX_PENDING_WAIT = 600.0
 
 # The connection was never established: the API has not seen the request.
 _NEVER_SENT = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
@@ -76,6 +81,8 @@ class _Attempts:
     def __init__(self, method: str, path: str, max_retries: int) -> None:
         self._max_retries = max_retries
         self._done = 0
+        self._pending_wait = 0.0
+        self._maybe_created = False
         self._keyed = method == "POST" and path == "/jobs"
         self._sent_once = method == "POST" and (
             path == "/jobs/bulk" or path.endswith("/retry")
@@ -89,35 +96,44 @@ class _Attempts:
 
     def wait_after(self, error: Union[TornadoAPIError, httpx.HTTPError]) -> Optional[float]:
         """Seconds to wait before sending again, or None to raise ``error`` now."""
+        advice = error.retry_after if isinstance(error, TornadoAPIError) else None
+        # 409 with a wait: the first request with this key is still running. Giving up
+        # would lose the ID of what it creates, so this does not count as a retry.
+        if (
+            isinstance(error, TornadoAPIError)
+            and error.status_code == 409
+            and advice is not None
+            and self._max_retries > 0
+            and self._pending_wait < _MAX_PENDING_WAIT
+        ):
+            self._pending_wait += max(advice, 1)
+            return min(advice, _MAX_RETRY_WAIT)
+
         attempt = self._done
         self._done += 1
         if attempt >= self._max_retries:
             return None
 
-        advice: Optional[float] = None
         if isinstance(error, httpx.HTTPError):
             refused = isinstance(error, _NEVER_SENT)
             transient = True
         else:
-            advice = error.retry_after
             # The API turns a request away with one of these before creating anything.
             refused = error.status_code == 429 or (
                 error.status_code == 503 and advice is not None
             )
-            # 409 with a wait: the first request with this key is still running.
-            transient = error.status_code >= 500 or (
-                error.status_code == 409 and advice is not None
-            )
+            transient = error.status_code >= 500
         if not refused and (self._sent_once or not transient):
             return None
 
-        wait = advice if advice is not None else 2.0 ** attempt
-        if wait > _MAX_RETRY_WAIT:
+        if advice is not None and advice > _MAX_RETRY_WAIT:
             return None
-        if refused:
+        if not refused:
+            self._maybe_created = True
+        elif not self._maybe_created:
             # The API replays the answer of a key for 24 h, refusals included.
             self._renew_key()
-        return wait
+        return advice if advice is not None else min(2.0 ** min(attempt, 6), _MAX_RETRY_WAIT)
 
 
 def _retry_after(response: httpx.Response, body: dict[str, Any]) -> Optional[int]:
@@ -136,7 +152,10 @@ def _retry_after(response: httpx.Response, body: dict[str, Any]) -> Optional[int
 
 def _path_id(value: str) -> str:
     """Encode an ID so that it stays one segment of the URL path."""
-    return quote(value, safe="")
+    if str(value) in (".", ".."):
+        # Encoding leaves dots as they are: the URL would lead to another route.
+        raise ValueError("Invalid ID")
+    return quote(str(value), safe="")
 
 
 def _deadline(timeout: Optional[float]) -> float:
@@ -162,7 +181,9 @@ class TornadoClient:
         max_retries: Maximum retries on transient errors (429, 5xx).
             Uses the wait the API asks for, else exponential backoff (1s, 2s,
             4s, ...). ``create_bulk_jobs`` and ``retry_job`` are not sent again
-            when the API may already have accepted them. Default: 3.
+            when the API may already have accepted them. A creation still
+            running after ``timeout`` (large show or channel) is followed for
+            up to 10 more minutes, outside this count. Default: 3.
         auth_mode: Authentication method: ``"api_key"`` or ``"bearer"``.
             Default: ``"api_key"``.
 
@@ -217,18 +238,16 @@ class TornadoClient:
         second ``asyncio.run()`` gets a new client.
         """
         loop = asyncio.get_running_loop()
-        if (
-            self._async_client is None
-            or self._async_client.is_closed
-            or self._async_loop is not loop
-        ):
-            self._async_loop = loop
-            self._async_client = httpx.AsyncClient(
+        client = self._async_client
+        if client is None or client.is_closed or self._async_loop is not loop:
+            client = httpx.AsyncClient(
                 base_url=self.base_url,
                 headers=self._headers(),
                 timeout=self.timeout,
             )
-        return self._async_client
+            # Set together, once created: another thread may be here with its own loop.
+            self._async_client, self._async_loop = client, loop
+        return client
 
     def _get_sync_client(self) -> httpx.Client:
         """Get or create the synchronous HTTP client (lazy initialization)."""
@@ -265,7 +284,7 @@ class TornadoClient:
                 if wait is None:
                     if isinstance(e, TornadoAPIError):
                         raise
-                    raise TornadoAPIError(str(e), 0) from e
+                    raise TornadoAPIError(str(e) or type(e).__name__, 0) from e
             await asyncio.sleep(wait)
 
     def _request_sync(
@@ -292,7 +311,7 @@ class TornadoClient:
                 if wait is None:
                     if isinstance(e, TornadoAPIError):
                         raise
-                    raise TornadoAPIError(str(e), 0) from e
+                    raise TornadoAPIError(str(e) or type(e).__name__, 0) from e
             time.sleep(wait)
 
     @staticmethod
@@ -304,7 +323,13 @@ class TornadoClient:
         """
         # Success responses
         if response.status_code in (200, 201):
-            return response.json()
+            try:
+                data = response.json()
+            except ValueError:
+                data = None
+            if not isinstance(data, dict):
+                raise TornadoAPIError("Response is not a JSON object", response.status_code)
+            return data
 
         # Most errors are {"error": ...}; an unknown job or batch is a bare `null`,
         # and a proxy in front of the API may answer with plain text.
@@ -488,7 +513,7 @@ class TornadoClient:
         if offset is not None:
             params["offset"] = offset
         if status is not None:
-            params["status"] = status
+            params["status"] = status.value if isinstance(status, JobStatus) else status
 
         data = await self._request("GET", "/jobs", params=params)
         jobs = [Job.from_dict(j) for j in data.get("jobs", [])]
@@ -923,7 +948,7 @@ class TornadoClient:
         if offset is not None:
             params["offset"] = offset
         if status is not None:
-            params["status"] = status
+            params["status"] = status.value if isinstance(status, JobStatus) else status
         data = self._request_sync("GET", "/jobs", params=params)
         jobs = [Job.from_dict(j) for j in data.get("jobs", [])]
         return jobs, data.get("total", len(jobs))

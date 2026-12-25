@@ -5,6 +5,8 @@ Tests serialization (to_dict), deserialization (from_dict), default value
 handling, and property accessors for all model classes.
 """
 
+import pytest
+
 from tornado_sdk.models import (
     CreateJobRequest,
     CreateBulkRequest,
@@ -15,6 +17,10 @@ from tornado_sdk.models import (
     MetadataResponse,
     UsageResponse,
     S3StorageConfig,
+    BlobStorageConfig,
+    GcsStorageConfig,
+    OssStorageConfig,
+    SlackWebhookConfig,
     InlineStorageConfig,
 )
 
@@ -287,3 +293,57 @@ def test_inline_storage_oss():
     d = config.to_dict()
     assert d["provider"] == "oss"
     assert d["access_key_id"] == "AKID"
+
+
+# =============================================================================
+# Fields documented by the API that must not be lost
+# =============================================================================
+
+
+def test_job_keeps_every_documented_result():
+    """The thumbnail, the listed object key and the partial-file notice are readable."""
+    notice = {"code": "beginning_unavailable", "estimated_start_seconds": 1764.0}
+    job = Job.from_dict(
+        {
+            "id": "j1",
+            "status": "Completed",
+            "thumbnail_url": "https://files.example.com/t.jpg",
+            "s3_key": "videos/v.mp4",
+            "content_notice": notice,
+        }
+    )
+    assert job.thumbnail_url == "https://files.example.com/t.jpg"
+    assert job.s3_key == "videos/v.mp4"
+    assert job.content_notice == notice
+
+
+def test_usage_says_when_billing_is_unavailable():
+    """Missing billing fields can be told apart from a key without billing."""
+    usage = UsageResponse.from_dict({"billing_error": "temporarily unavailable"})
+    assert usage.billing_error == "temporarily unavailable"
+    assert UsageResponse.from_dict({}).billing_error is None
+
+
+# =============================================================================
+# Credentials stay out of logs
+# =============================================================================
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        S3StorageConfig("https://s3", "b", "auto", "AK", "s3cret"),
+        BlobStorageConfig("account", "videos", account_key="s3cret"),
+        BlobStorageConfig("account", "videos", sas_token="s3cret"),
+        GcsStorageConfig("project", "b", "s3cret"),
+        OssStorageConfig("https://oss", "b", "AK", "s3cret"),
+        SlackWebhookConfig("https://hooks.slack.com/services/s3cret"),
+        InlineStorageConfig.s3("https://s3", "b", "auto", "AK", "s3cret"),
+    ],
+)
+def test_repr_hides_the_secret(config):
+    """Logging a configuration, or the request that carries it, shows no secret."""
+    request = CreateJobRequest(url="https://example.com/v", storage=config)
+    assert "s3cret" not in repr(config)
+    assert "s3cret" not in repr(request)
+    assert "s3cret" in str(config.to_dict())

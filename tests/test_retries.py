@@ -8,6 +8,7 @@ import asyncio
 import http.server
 import json
 import threading
+import uuid
 
 import httpx
 import pytest
@@ -67,7 +68,7 @@ def test_lost_creation_reply_is_sent_again_with_the_same_key(call, waits):
     )
     assert call("create_job", "https://example.com/v") == "j1"
     assert len(set(keys(route))) == 1
-    assert waits == [1, 2, 4]
+    assert waits == [1, 2, 2]
 
 
 @respx.mock
@@ -83,6 +84,48 @@ def test_refused_creation_gets_a_new_key(call, waits):
     assert call("create_job", "https://example.com/v") == "j1"
     assert len(set(keys(route))) == 3
     assert waits == [0, 5]
+
+
+@pytest.mark.parametrize("lost", [httpx.ReadTimeout("lost"), httpx.Response(502)])
+@pytest.mark.parametrize(
+    "refusal",
+    [
+        httpx.Response(429, headers={"Retry-After": "0"}),
+        httpx.Response(503, headers={"Retry-After": "0"}),
+        httpx.ConnectError("refused"),
+    ],
+)
+@respx.mock
+def test_refusal_after_a_lost_reply_keeps_the_key(call, waits, lost, refusal):
+    # The lost request may have created the job: only its key finds it again.
+    route = respx.post(f"{BASE_URL}/jobs").mock(side_effect=[lost, refusal, CREATED])
+    assert call("create_job", "https://example.com/v") == "j1"
+    assert len(set(keys(route))) == 1
+
+
+@respx.mock
+def test_creation_still_running_is_waited_for(call, waits):
+    # Listing the episodes of a show can take the API minutes.
+    running = httpx.Response(409, json={"error": "not yet available", "retry_after": 2})
+    route = respx.post(f"{BASE_URL}/jobs").mock(
+        side_effect=[httpx.ReadTimeout("slow")]
+        + [running] * 60
+        + [httpx.Response(201, json={"batch_id": "b1", "cached": True})]
+    )
+    assert call("create_job", "https://open.spotify.com/show/x") == "b1"
+    assert len(set(keys(route))) == 1
+    assert waits == [1] + [2] * 60
+
+
+@respx.mock
+def test_creation_that_never_answers_is_given_up(call, waits):
+    respx.post(f"{BASE_URL}/jobs").mock(
+        return_value=httpx.Response(409, json={"error": "not yet available", "retry_after": 2})
+    )
+    with pytest.raises(TornadoAPIError) as raised:
+        call("create_job", "https://open.spotify.com/show/x")
+    assert raised.value.status_code == 409
+    assert 600 <= sum(waits) <= 610
 
 
 @respx.mock
@@ -137,6 +180,15 @@ def test_last_attempt_raises_without_waiting(call, waits):
         call("get_usage", max_retries=1)
     assert raised.value.retry_after == 30
     assert waits == [30]
+
+
+@respx.mock
+def test_every_retry_asked_for_is_made(call, waits):
+    route = respx.get(f"{BASE_URL}/usage").mock(return_value=httpx.Response(500))
+    with pytest.raises(TornadoAPIError):
+        call("get_usage", max_retries=9)
+    assert route.call_count == 10
+    assert waits == [1, 2, 4, 8, 16, 32, 60, 60, 60]
 
 
 @pytest.mark.parametrize("field", ["retry_after", "retry_after_secs"])
@@ -243,6 +295,81 @@ def test_id_stays_one_path_segment(call):
     route = respx.route().mock(return_value=httpx.Response(200, json={"id": "x"}))
     call("get_job", "a/b?c")
     assert route.calls.last.request.url.raw_path == b"/jobs/a%2Fb%3Fc"
+
+
+@pytest.mark.parametrize("job_id", [".", ".."])
+@respx.mock
+def test_id_that_would_change_the_route_is_refused(call, job_id):
+    route = respx.route().mock(return_value=httpx.Response(200, json={"id": "x"}))
+    with pytest.raises(ValueError):
+        call("get_job", job_id)
+    assert not route.called
+
+
+@respx.mock
+def test_id_can_be_a_uuid(call):
+    job_id = uuid.uuid4()
+    route = respx.get(f"{BASE_URL}/jobs/{job_id}").mock(
+        return_value=httpx.Response(200, json={"id": str(job_id)})
+    )
+    assert call("get_job", job_id).id == str(job_id)
+    assert route.called
+
+
+@pytest.mark.parametrize("status", ["Completed", JobStatus.COMPLETED])
+@respx.mock
+def test_status_filter_accepts_the_enum(call, status):
+    route = respx.get(f"{BASE_URL}/jobs").mock(
+        return_value=httpx.Response(200, json={"jobs": [], "total": 0})
+    )
+    call("list_jobs", status=status)
+    assert route.calls.last.request.url.params["status"] == "Completed"
+
+
+@pytest.mark.parametrize("body", ["null", "[]", "", "<html>"])
+@respx.mock
+def test_success_without_a_json_object_is_an_api_error(call, waits, body):
+    route = respx.post(f"{BASE_URL}/jobs").mock(return_value=httpx.Response(200, text=body))
+    with pytest.raises(TornadoAPIError) as raised:
+        call("create_job", "https://example.com/v")
+    assert raised.value.status_code == 200
+    assert route.call_count == 1
+
+
+@respx.mock
+def test_network_error_without_a_message_is_named(call):
+    respx.get(f"{BASE_URL}/usage").mock(side_effect=httpx.ReadTimeout(""))
+    with pytest.raises(TornadoAPIError, match="ReadTimeout"):
+        call("get_usage", max_retries=0)
+
+
+def test_two_loops_in_two_threads_never_share_connections(monkeypatch):
+    client = TornadoClient(api_key="k")
+    other = asyncio.new_event_loop()
+    made = []
+    real = httpx.AsyncClient
+
+    def get_from_other_thread():
+        got = []
+        thread = threading.Thread(
+            target=lambda: got.append(other.run_until_complete(client._get_async_client()))
+        )
+        thread.start()
+        thread.join()
+        return got[0]
+
+    def create(**kwargs):
+        made.append(None)
+        if len(made) == 1:  # the other thread gets its client during this creation
+            get_from_other_thread()
+        return real(**kwargs)
+
+    monkeypatch.setattr("tornado_sdk.client.httpx.AsyncClient", create)
+    try:
+        mine = asyncio.run(client._get_async_client())
+        assert get_from_other_thread() is not mine
+    finally:
+        other.close()
 
 
 def test_client_survives_several_event_loops():
