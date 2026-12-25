@@ -6,7 +6,8 @@ with the Tornado Video Downloader API. It supports:
 
 - **Async methods** (default): ``create_job``, ``get_job``, ``wait_for_job``, etc.
 - **Sync wrappers**: ``sync_create_job``, ``sync_get_job``, ``sync_wait_for_job``, etc.
-- **Auto-retry**: Configurable retry with exponential backoff on 429 and 5xx errors.
+- **Auto-retry**: Configurable retry with exponential backoff on 429 and 5xx errors,
+  without ever creating the same job twice.
 - **Connection pooling**: Reuses HTTP connections via httpx for performance.
 
 Usage:
@@ -25,8 +26,10 @@ from __future__ import annotations
 
 import asyncio
 import time
+import uuid
 import warnings
 from typing import Any, Optional, Union
+from urllib.parse import quote
 
 import httpx
 
@@ -53,6 +56,93 @@ from tornado_sdk.models import (
     UsageResponse,
 )
 
+# Longest wait slept through before a retry. The API can ask for up to an hour
+# (hourly download cap): beyond this the error is raised at once.
+_MAX_RETRY_WAIT = 60.0
+
+# The connection was never established: the API has not seen the request.
+_NEVER_SENT = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
+
+
+class _Attempts:
+    """Says, for one request, whether and when it can be sent again.
+
+    Shared by the async and sync transports. A request that creates jobs is sent
+    again only if that cannot create them twice: ``POST /jobs`` carries an
+    idempotency key; the API has none for ``/jobs/bulk`` and ``/jobs/{id}/retry``,
+    so those two stop once the API may have accepted them.
+    """
+
+    def __init__(self, method: str, path: str, max_retries: int) -> None:
+        self._max_retries = max_retries
+        self._done = 0
+        self._keyed = method == "POST" and path == "/jobs"
+        self._sent_once = method == "POST" and (
+            path == "/jobs/bulk" or path.endswith("/retry")
+        )
+        self.headers: dict[str, str] = {}
+        self._renew_key()
+
+    def _renew_key(self) -> None:
+        if self._keyed:
+            self.headers["x-idempotency-key"] = uuid.uuid4().hex
+
+    def wait_after(self, error: Union[TornadoAPIError, httpx.HTTPError]) -> Optional[float]:
+        """Seconds to wait before sending again, or None to raise ``error`` now."""
+        attempt = self._done
+        self._done += 1
+        if attempt >= self._max_retries:
+            return None
+
+        advice: Optional[float] = None
+        if isinstance(error, httpx.HTTPError):
+            refused = isinstance(error, _NEVER_SENT)
+            transient = True
+        else:
+            advice = error.retry_after
+            # The API turns a request away with one of these before creating anything.
+            refused = error.status_code == 429 or (
+                error.status_code == 503 and advice is not None
+            )
+            # 409 with a wait: the first request with this key is still running.
+            transient = error.status_code >= 500 or (
+                error.status_code == 409 and advice is not None
+            )
+        if not refused and (self._sent_once or not transient):
+            return None
+
+        wait = advice if advice is not None else 2.0 ** attempt
+        if wait > _MAX_RETRY_WAIT:
+            return None
+        if refused:
+            # The API replays the answer of a key for 24 h, refusals included.
+            self._renew_key()
+        return wait
+
+
+def _retry_after(response: httpx.Response, body: dict[str, Any]) -> Optional[int]:
+    """Seconds the API asks to wait: ``Retry-After`` header, else the body."""
+    for value in (
+        response.headers.get("Retry-After"),
+        body.get("retry_after"),
+        body.get("retry_after_secs"),
+    ):
+        try:
+            return max(0, int(value))  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+def _path_id(value: str) -> str:
+    """Encode an ID so that it stays one segment of the URL path."""
+    return quote(value, safe="")
+
+
+def _deadline(timeout: Optional[float]) -> float:
+    """``time.monotonic()`` value at which a wait gives up; never if ``timeout`` is None or 0."""
+    return time.monotonic() + timeout if timeout else float("inf")
+
 
 class TornadoClient:
     """Client for the Tornado Video Downloader API.
@@ -70,7 +160,9 @@ class TornadoClient:
         base_url: API base URL. Default: ``https://api.tornadoapi.io``.
         timeout: HTTP request timeout in seconds. Default: 30.
         max_retries: Maximum retries on transient errors (429, 5xx).
-            Uses exponential backoff (1s, 2s, 4s, ...). Default: 3.
+            Uses the wait the API asks for, else exponential backoff (1s, 2s,
+            4s, ...). ``create_bulk_jobs`` and ``retry_job`` are not sent again
+            when the API may already have accepted them. Default: 3.
         auth_mode: Authentication method: ``"api_key"`` or ``"bearer"``.
             Default: ``"api_key"``.
 
@@ -99,6 +191,7 @@ class TornadoClient:
         self.auth_mode = auth_mode
         # Lazy-initialized HTTP clients (one for async, one for sync)
         self._async_client: Optional[httpx.AsyncClient] = None
+        self._async_loop: Optional[asyncio.AbstractEventLoop] = None
         self._sync_client: Optional[httpx.Client] = None
 
     def _headers(self) -> dict[str, str]:
@@ -119,9 +212,17 @@ class TornadoClient:
     async def _get_async_client(self) -> httpx.AsyncClient:
         """Get or create the async HTTP client (lazy initialization).
 
-        The client is reused across requests for connection pooling.
+        The client is reused across requests for connection pooling, within one
+        event loop: its connections die with the loop that opened them, so a
+        second ``asyncio.run()`` gets a new client.
         """
-        if self._async_client is None or self._async_client.is_closed:
+        loop = asyncio.get_running_loop()
+        if (
+            self._async_client is None
+            or self._async_client.is_closed
+            or self._async_loop is not loop
+        ):
+            self._async_loop = loop
             self._async_client = httpx.AsyncClient(
                 base_url=self.base_url,
                 headers=self._headers(),
@@ -148,47 +249,24 @@ class TornadoClient:
     ) -> dict[str, Any]:
         """Execute an async HTTP request with automatic retry on transient errors.
 
-        Retry strategy:
-            - 429 (Rate Limited): Wait for Retry-After header value, or exponential backoff
-            - 5xx (Server Error): Exponential backoff (2^attempt seconds)
-            - Network errors (httpx.HTTPError): Exponential backoff
-
-        Non-retryable errors (400, 401, 403, 404) are raised immediately.
+        What is sent again, and after how long, is ``_Attempts``'s call. Other
+        errors (400, 401, 403, 404) are raised immediately.
         """
         client = await self._get_async_client()
-        last_exc: Optional[Exception] = None
-
-        for attempt in range(self.max_retries + 1):
+        attempts = _Attempts(method, path, self.max_retries)
+        while True:
             try:
                 response = await client.request(
-                    method, path, json=json, params=params
+                    method, path, json=json, params=params, headers=attempts.headers
                 )
                 return self._handle_response(response)
-            except (RateLimitError, TornadoAPIError) as e:
-                # Retry on rate limit (429) with Retry-After or backoff
-                if isinstance(e, RateLimitError):
-                    wait = e.retry_after or (2 ** attempt)
-                    await asyncio.sleep(wait)
-                    last_exc = e
-                    continue
-                # Retry on server errors (5xx) with backoff
-                if isinstance(e, TornadoAPIError) and e.status_code >= 500:
-                    if attempt < self.max_retries:
-                        await asyncio.sleep(2 ** attempt)
-                        last_exc = e
-                        continue
-                # Non-retryable API errors (400, 401, 403, 404) — raise immediately
-                raise
-            except httpx.HTTPError as e:
-                # Network-level errors (timeout, connection refused, etc.)
-                if attempt < self.max_retries:
-                    await asyncio.sleep(2 ** attempt)
-                    last_exc = e
-                    continue
-                raise TornadoAPIError(str(e), 0) from e
-
-        # All retries exhausted — raise the last error
-        raise last_exc  # type: ignore[misc]
+            except (TornadoAPIError, httpx.HTTPError) as e:
+                wait = attempts.wait_after(e)
+                if wait is None:
+                    if isinstance(e, TornadoAPIError):
+                        raise
+                    raise TornadoAPIError(str(e), 0) from e
+            await asyncio.sleep(wait)
 
     def _request_sync(
         self,
@@ -202,32 +280,20 @@ class TornadoClient:
         Same retry logic as ``_request()`` but uses time.sleep instead of asyncio.sleep.
         """
         client = self._get_sync_client()
-        last_exc: Optional[Exception] = None
-
-        for attempt in range(self.max_retries + 1):
+        attempts = _Attempts(method, path, self.max_retries)
+        while True:
             try:
-                response = client.request(method, path, json=json, params=params)
+                response = client.request(
+                    method, path, json=json, params=params, headers=attempts.headers
+                )
                 return self._handle_response(response)
-            except (RateLimitError, TornadoAPIError) as e:
-                if isinstance(e, RateLimitError):
-                    wait = e.retry_after or (2 ** attempt)
-                    time.sleep(wait)
-                    last_exc = e
-                    continue
-                if isinstance(e, TornadoAPIError) and e.status_code >= 500:
-                    if attempt < self.max_retries:
-                        time.sleep(2 ** attempt)
-                        last_exc = e
-                        continue
-                raise
-            except httpx.HTTPError as e:
-                if attempt < self.max_retries:
-                    time.sleep(2 ** attempt)
-                    last_exc = e
-                    continue
-                raise TornadoAPIError(str(e), 0) from e
-
-        raise last_exc  # type: ignore[misc]
+            except (TornadoAPIError, httpx.HTTPError) as e:
+                wait = attempts.wait_after(e)
+                if wait is None:
+                    if isinstance(e, TornadoAPIError):
+                        raise
+                    raise TornadoAPIError(str(e), 0) from e
+            time.sleep(wait)
 
     @staticmethod
     def _handle_response(response: httpx.Response) -> dict[str, Any]:
@@ -240,13 +306,17 @@ class TornadoClient:
         if response.status_code in (200, 201):
             return response.json()
 
-        # Parse error body (API always returns JSON with "error" key)
+        # Most errors are {"error": ...}; an unknown job or batch is a bare `null`,
+        # and a proxy in front of the API may answer with plain text.
         try:
             body = response.json()
-        except Exception:
+        except ValueError:
             body = {"error": response.text}
+        if not isinstance(body, dict):
+            body = {}
 
-        error_msg = body.get("error", f"HTTP {response.status_code}")
+        error_msg = body.get("error") or f"HTTP {response.status_code}"
+        retry_after = _retry_after(response, body)
 
         # Map HTTP status codes to specific exception types
         if response.status_code in (401, 403):
@@ -254,18 +324,11 @@ class TornadoClient:
         elif response.status_code == 404:
             raise NotFoundError(error_msg, response.status_code, body)
         elif response.status_code == 429:
-            # Extract Retry-After header for rate limit backoff
-            retry_after = None
-            if "Retry-After" in response.headers:
-                try:
-                    retry_after = int(response.headers["Retry-After"])
-                except ValueError:
-                    pass
             raise RateLimitError(error_msg, 429, body, retry_after)
         elif response.status_code == 400:
             raise ValidationError(error_msg, 400, body)
         else:
-            raise TornadoAPIError(error_msg, response.status_code, body)
+            raise TornadoAPIError(error_msg, response.status_code, body, retry_after)
 
     # =========================================================================
     # Connection Lifecycle
@@ -277,7 +340,11 @@ class TornadoClient:
         Should be called when you're done using the client, or use
         the async context manager instead (``async with TornadoClient(...) as client:``).
         """
-        if self._async_client and not self._async_client.is_closed:
+        if (
+            self._async_client
+            and not self._async_client.is_closed
+            and self._async_loop is asyncio.get_running_loop()
+        ):
             await self._async_client.aclose()
         if self._sync_client and not self._sync_client.is_closed:
             self._sync_client.close()
@@ -395,7 +462,7 @@ class TornadoClient:
         Raises:
             NotFoundError: If the job ID doesn't exist or has expired (24h TTL).
         """
-        data = await self._request("GET", f"/jobs/{job_id}")
+        data = await self._request("GET", f"/jobs/{_path_id(job_id)}")
         return Job.from_dict(data)
 
     async def list_jobs(
@@ -438,7 +505,7 @@ class TornadoClient:
         Returns:
             API response dict with cancellation status.
         """
-        return await self._request("DELETE", f"/jobs/{job_id}")
+        return await self._request("DELETE", f"/jobs/{_path_id(job_id)}")
 
     async def retry_job(self, job_id: str) -> dict[str, Any]:
         """Retry a failed job with the same parameters.
@@ -451,7 +518,7 @@ class TornadoClient:
         Returns:
             API response dict with the new job ID.
         """
-        return await self._request("POST", f"/jobs/{job_id}/retry")
+        return await self._request("POST", f"/jobs/{_path_id(job_id)}/retry")
 
     async def delete_job_file(self, job_id: str) -> dict[str, Any]:
         """Delete the output file of a completed job from cloud storage.
@@ -464,7 +531,7 @@ class TornadoClient:
         Returns:
             API response dict confirming deletion.
         """
-        return await self._request("DELETE", f"/jobs/{job_id}/file")
+        return await self._request("DELETE", f"/jobs/{_path_id(job_id)}/file")
 
     async def wait_for_job(
         self,
@@ -473,7 +540,7 @@ class TornadoClient:
         poll_interval: float = 2.0,
         timeout: Optional[float] = None,
     ) -> Job:
-        """Poll a job until it reaches a terminal state (Completed/Failed/Cancelled).
+        """Poll a job until it reaches a terminal state (see ``Job.is_terminal``).
 
         This is a convenience method that repeatedly calls get_job() until
         the job finishes. Use this instead of writing your own polling loop.
@@ -489,16 +556,17 @@ class TornadoClient:
         Raises:
             TimeoutError: If the timeout is reached before the job completes.
         """
-        start = time.monotonic()
+        deadline = _deadline(timeout)
         while True:
             job = await self.get_job(job_id)
             if job.is_terminal:
                 return job
-            if timeout and (time.monotonic() - start) >= timeout:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 raise TimeoutError(
                     f"Job {job_id} did not complete within {timeout}s (status: {job.status.value})"
                 )
-            await asyncio.sleep(poll_interval)
+            await asyncio.sleep(min(poll_interval, remaining))
 
     # =========================================================================
     # Bulk Jobs — Multiple Videos at Once
@@ -591,7 +659,7 @@ class TornadoClient:
         Returns:
             BatchJob with episode counts and progress info.
         """
-        data = await self._request("GET", f"/batch/{batch_id}")
+        data = await self._request("GET", f"/batch/{_path_id(batch_id)}")
         return BatchJob.from_dict(data)
 
     async def rename_batch_jobs(
@@ -611,7 +679,7 @@ class TornadoClient:
             Dict with ``updated`` count and ``errors`` list.
         """
         return await self._request(
-            "PATCH", f"/batch/{batch_id}/jobs", json={"renames": renames}
+            "PATCH", f"/batch/{_path_id(batch_id)}/jobs", json={"renames": renames}
         )
 
     async def start_batch(self, batch_id: str) -> dict[str, Any]:
@@ -626,7 +694,7 @@ class TornadoClient:
         Returns:
             Dict with ``batch_id``, ``started_jobs`` count, and ``status``.
         """
-        return await self._request("POST", f"/batch/{batch_id}/start")
+        return await self._request("POST", f"/batch/{_path_id(batch_id)}/start")
 
     async def wait_for_batch(
         self,
@@ -635,7 +703,7 @@ class TornadoClient:
         poll_interval: float = 5.0,
         timeout: Optional[float] = None,
     ) -> BatchJob:
-        """Poll a batch until all episodes are done (completed or failed).
+        """Poll a batch until all episodes are done (completed, failed or skipped).
 
         Args:
             batch_id: The batch UUID.
@@ -648,20 +716,17 @@ class TornadoClient:
         Raises:
             TimeoutError: If timeout is reached before the batch finishes.
         """
-        start = time.monotonic()
+        deadline = _deadline(timeout)
         while True:
             batch = await self.get_batch(batch_id)
-            # Check if batch is done (all episodes processed)
-            if batch.is_completed or batch.status in ("completed", "failed"):
+            if batch.is_finished:
                 return batch
-            done = batch.completed_episodes + batch.failed_episodes
-            if done >= batch.total_episodes and batch.total_episodes > 0:
-                return batch
-            if timeout and (time.monotonic() - start) >= timeout:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 raise TimeoutError(
                     f"Batch {batch_id} did not complete within {timeout}s"
                 )
-            await asyncio.sleep(poll_interval)
+            await asyncio.sleep(min(poll_interval, remaining))
 
     # =========================================================================
     # Metadata — Video Info Without Downloading
@@ -841,7 +906,7 @@ class TornadoClient:
 
     def sync_get_job(self, job_id: str) -> Job:
         """Synchronous version of ``get_job()``. Returns Job object."""
-        data = self._request_sync("GET", f"/jobs/{job_id}")
+        data = self._request_sync("GET", f"/jobs/{_path_id(job_id)}")
         return Job.from_dict(data)
 
     def sync_list_jobs(
@@ -865,15 +930,15 @@ class TornadoClient:
 
     def sync_cancel_job(self, job_id: str) -> dict[str, Any]:
         """Synchronous version of ``cancel_job()``."""
-        return self._request_sync("DELETE", f"/jobs/{job_id}")
+        return self._request_sync("DELETE", f"/jobs/{_path_id(job_id)}")
 
     def sync_retry_job(self, job_id: str) -> dict[str, Any]:
         """Synchronous version of ``retry_job()``."""
-        return self._request_sync("POST", f"/jobs/{job_id}/retry")
+        return self._request_sync("POST", f"/jobs/{_path_id(job_id)}/retry")
 
     def sync_delete_job_file(self, job_id: str) -> dict[str, Any]:
         """Synchronous version of ``delete_job_file()``."""
-        return self._request_sync("DELETE", f"/jobs/{job_id}/file")
+        return self._request_sync("DELETE", f"/jobs/{_path_id(job_id)}/file")
 
     def sync_get_metadata(self, url: str) -> MetadataResponse:
         """Synchronous version of ``get_metadata()``. Returns MetadataResponse."""
@@ -887,7 +952,7 @@ class TornadoClient:
 
     def sync_get_batch(self, batch_id: str) -> BatchJob:
         """Synchronous version of ``get_batch()``. Returns BatchJob."""
-        data = self._request_sync("GET", f"/batch/{batch_id}")
+        data = self._request_sync("GET", f"/batch/{_path_id(batch_id)}")
         return BatchJob.from_dict(data)
 
     def sync_create_bulk_jobs(
@@ -924,13 +989,14 @@ class TornadoClient:
 
         Blocks the current thread until the job reaches a terminal state.
         """
-        start_t = time.monotonic()
+        deadline = _deadline(timeout)
         while True:
             job = self.sync_get_job(job_id)
             if job.is_terminal:
                 return job
-            if timeout and (time.monotonic() - start_t) >= timeout:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 raise TimeoutError(
                     f"Job {job_id} did not complete within {timeout}s (status: {job.status.value})"
                 )
-            time.sleep(poll_interval)
+            time.sleep(min(poll_interval, remaining))

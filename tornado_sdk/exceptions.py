@@ -36,6 +36,7 @@ class TornadoAPIError(TornadoError):
     Attributes:
         status_code: HTTP status code (e.g., 400, 401, 404, 429, 500).
         response_body: Parsed JSON response body from the API.
+        retry_after: Seconds the API asks to wait before retrying, if it says so.
     """
 
     def __init__(
@@ -43,9 +44,11 @@ class TornadoAPIError(TornadoError):
         message: str,
         status_code: int,
         response_body: Optional[dict[str, Any]] = None,
+        retry_after: Optional[int] = None,
     ) -> None:
         self.status_code = status_code
         self.response_body = response_body or {}
+        self.retry_after = retry_after
         super().__init__(message)
 
     def __str__(self) -> str:
@@ -77,7 +80,8 @@ class RateLimitError(TornadoAPIError):
     automatically when max_retries > 0.
 
     Attributes:
-        retry_after: Suggested wait time in seconds (from Retry-After header).
+        retry_after: Suggested wait time in seconds (Retry-After header, else
+            the response body).
     """
 
     def __init__(
@@ -87,8 +91,7 @@ class RateLimitError(TornadoAPIError):
         response_body: Optional[dict[str, Any]] = None,
         retry_after: Optional[int] = None,
     ) -> None:
-        self.retry_after = retry_after
-        super().__init__(message, status_code, response_body)
+        super().__init__(message, status_code, response_body, retry_after)
 
 
 class NotFoundError(TornadoAPIError):

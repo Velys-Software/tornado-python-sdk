@@ -25,19 +25,35 @@ from typing import Any, Optional
 
 
 class JobStatus(str, Enum):
-    """Possible states of a download job in the pipeline.
+    """Possible states of a download job.
 
-    Lifecycle: Pending -> Downloading -> Muxing -> Uploading -> Completed
-    A job can transition to Failed or Cancelled from any active state.
+    Lifecycle: Pending -> Processing -> one of the final states below. The stage
+    of a job being processed is in ``Job.step``.
     """
 
     PENDING = "Pending"           # Queued, waiting for a worker to pick it up
-    DOWNLOADING = "Downloading"   # Worker is downloading video/audio streams
-    MUXING = "Muxing"             # FFmpeg is muxing audio+video into final container
-    UPLOADING = "Uploading"       # Uploading the final file to cloud storage
-    COMPLETED = "Completed"       # Done - s3_url is available
-    FAILED = "Failed"             # Failed - check error and error_type fields
-    CANCELLED = "Cancelled"       # Cancelled by user via DELETE /jobs/:id
+    PROCESSING = "Processing"     # A worker is on it: see Job.step
+    DOWNLOADING = "Downloading"   # Not sent by the current API (stage: Job.step)
+    MUXING = "Muxing"             # Not sent by the current API (stage: Job.step)
+    UPLOADING = "Uploading"       # Not sent by the current API (stage: Job.step)
+    COMPLETED = "Completed"       # Final: s3_url is available
+    FAILED = "Failed"             # Final: check error and error_type fields
+    WARNING = "Warning"           # Final: the content was refused (private, geo-blocked...)
+    SKIPPED = "Skipped"           # Final: deliberately not processed
+    CANCELLED = "Cancelled"       # Final: cancelled by user via DELETE /jobs/:id
+    CANCELLED_BY_ADMIN = "CancelledByAdmin"  # Final: cancelled by an operator
+
+
+_TERMINAL_STATUSES = frozenset(
+    {
+        JobStatus.COMPLETED,
+        JobStatus.FAILED,
+        JobStatus.WARNING,
+        JobStatus.SKIPPED,
+        JobStatus.CANCELLED,
+        JobStatus.CANCELLED_BY_ADMIN,
+    }
+)
 
 
 # =============================================================================
@@ -459,18 +475,22 @@ class Job:
 
     @property
     def is_failed(self) -> bool:
-        """True if the job failed. Check ``error`` for details."""
+        """True if processing failed. Check ``error`` for details.
+
+        A refused content (private, geo-blocked...) is ``JobStatus.WARNING``, not
+        a failure: ``error`` is set for both.
+        """
         return self.status == JobStatus.FAILED
 
     @property
     def is_cancelled(self) -> bool:
-        """True if the job was cancelled by the user."""
-        return self.status == JobStatus.CANCELLED
+        """True if the job was cancelled, by the user or by an operator."""
+        return self.status in (JobStatus.CANCELLED, JobStatus.CANCELLED_BY_ADMIN)
 
     @property
     def is_terminal(self) -> bool:
         """True if the job is in a final state and will not change anymore."""
-        return self.status in (JobStatus.COMPLETED, JobStatus.FAILED, JobStatus.CANCELLED)
+        return self.status in _TERMINAL_STATUSES
 
 
 @dataclass
@@ -483,12 +503,13 @@ class BatchJob:
 
     id: str                                        # Batch UUID
     show_url: str                                  # Original Spotify show URL
-    status: str                                    # Batch status: "paused", "processing", "completed"
+    status: str                                    # "paused", "processing", "completed" or "finished"
     folder: Optional[str] = None                   # S3 folder prefix for all episodes
     total_episodes: int = 0                        # Total number of episodes in the batch
     completed_episodes: int = 0                    # Episodes that finished successfully
     failed_episodes: int = 0                       # Episodes that failed
     episode_jobs: list[str] = field(default_factory=list)  # List of individual job UUIDs
+    skipped_episodes: int = 0                      # Episodes deliberately not processed
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> BatchJob:
@@ -502,23 +523,35 @@ class BatchJob:
             completed_episodes=data.get("completed_episodes", 0),
             failed_episodes=data.get("failed_episodes", 0),
             episode_jobs=data.get("episode_jobs", []),
+            skipped_episodes=data.get("skipped_episodes", 0),
         )
 
     @property
     def is_completed(self) -> bool:
-        """True if the batch status is 'completed'."""
+        """True if every episode succeeded (batch status 'completed')."""
         return self.status == "completed"
+
+    @property
+    def is_finished(self) -> bool:
+        """True if no episode is left to process, whatever their outcome."""
+        return self.status in ("completed", "finished", "failed") or (
+            0 < self.total_episodes <= self._done_episodes
+        )
+
+    @property
+    def _done_episodes(self) -> int:
+        return self.completed_episodes + self.failed_episodes + self.skipped_episodes
 
     @property
     def progress_percent(self) -> float:
         """Overall batch progress as a percentage (0.0 - 100.0).
 
-        Includes both completed and failed episodes in the numerator,
-        since failed episodes are also "done" from a progress perspective.
+        Includes completed, failed and skipped episodes in the numerator,
+        since all of them are "done" from a progress perspective.
         """
         if self.total_episodes == 0:
             return 0.0
-        return (self.completed_episodes + self.failed_episodes) / self.total_episodes * 100
+        return self._done_episodes / self.total_episodes * 100
 
 
 @dataclass

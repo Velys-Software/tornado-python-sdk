@@ -84,7 +84,7 @@ print(f"Download URL: {job.s3_url}")
 - **Live Stream Recording** — Record YouTube and Twitch live streams
 - **Subtitle Downloads** — Extract subtitles alongside video files
 - **Metadata Extraction** — Get video info (title, duration, resolution) without downloading
-- **Auto-Retry** — Automatic retry with exponential backoff on rate limits (429) and server errors (5xx)
+- **Auto-Retry** — Automatic retry on rate limits (429), server errors (5xx) and lost connections, without ever creating the same job twice
 - **Type-Safe** — Full type hints and dataclass models
 - **Webhooks** — Completion, progress, and failure notifications
 - **Slack Notifications** — Get alerted on job failures via Slack webhooks
@@ -158,6 +158,7 @@ result = await client.create_bulk_jobs(
     max_resolution="1080",
 )
 # result = {"batch_id": "...", "total_jobs": 2, "job_ids": ["...", "..."]}
+# "rejected_jobs" lists the positions (from 0) of the items to submit again, if any
 ```
 
 ### Spotify Podcast Downloader (Batch)
