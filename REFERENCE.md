@@ -1,8 +1,8 @@
 # Tornado Python SDK reference
 
-Describes the source at commit `426b23f` (2026-12-25).
+Describes version 1.0.0 of the SDK.
 
-This page lists the whole public surface of the SDK. For a guided introduction, read the [README](README.md). For the meaning of every API field, read the [API documentation](https://docs.tornadoapi.io).
+This page lists the main types and methods of the SDK. For a guided introduction, read the [README](README.md). For the meaning of every API field, read the [API documentation](https://docs.tornadoapi.io).
 
 ## Contents
 
@@ -23,8 +23,10 @@ This page lists the whole public surface of the SDK. For a guided introduction, 
 ## Installation
 
 ```bash
-pip install tornado-sdk
+pip install git+https://github.com/Velys-Software/tornado-python-sdk
 ```
+
+The SDK is not published on PyPI. Do not run `pip install tornado-sdk`: that name does not belong to this project today.
 
 - Package name `tornado-sdk`, import name `tornado_sdk`, version 1.0.0.
 - Python 3.10 or later. The only runtime dependency is `httpx` (0.25.0 or later).
@@ -104,19 +106,19 @@ Pass these as keyword arguments of `create_job`, or of `create_bulk_jobs` when t
 | `video_codec` | `video_codec` | yes | `copy`, `h264`, `h265`, `hevc`, `vp9`, `vp8` |
 | `audio_codec` | `audio_codec` | yes | `copy`, `aac`, `opus`, `mp3`, `vorbis` |
 | `audio_bitrate` | `audio_bitrate` | yes | Audio bitrate, for example `192k` |
-| `video_quality` | `video_quality` | yes | CRF value, 0 to 51 |
+| `video_quality` | `video_quality` | yes | CRF value, 0 to 51 (lower is better); used only when the video codec is not `copy` |
 | `quality_preset` | `quality_preset` | yes | `highest`, `high`, `medium`, `low`, `lowest` |
 | `max_resolution` | `max_resolution` | yes | `best`, `2160`, `1440`, `1080`, `720`, `480`, `360`, `240`, `144`, `lowest` |
 | `filename` | `filename` | per item | Output file name; for bulk, set it on each item |
 | `folder` | `folder` | yes | Folder prefix of the delivered file |
 | `audio_only` | `audio_only` | yes | Deliver audio only; set the format explicitly |
 | `download_subtitles` | `download_subtitles` | yes | Also deliver subtitles |
-| `download_thumbnail` | `download_thumbnail` | yes | Also deliver the thumbnail |
+| `download_thumbnail` | `download_thumbnail` | yes | Also deliver the thumbnail. Do not rely on it for YouTube: the job can complete without one |
 | `clip_start` | `clip_start` | yes | Start of a single clip, for example `00:01:30` |
 | `clip_end` | `clip_end` | yes | End of a single clip |
 | `live_recording` | `live_recording` | yes | Record a live stream |
 | `live_from_start` | `live_from_start` | yes | Record the live stream from its beginning |
-| `max_duration` | `max_duration` | yes | Maximum duration, in seconds |
+| `max_duration` | `max_duration` | yes | Maximum recording time of a live stream, in seconds. On-demand videos are delivered, and billed, in full |
 | `wait_for_video` | `wait_for_video` | yes | Wait for a scheduled stream |
 | `webhook_url` | `webhook_url` | no | URL that receives the job notifications |
 | `enable_progress_webhook` | `enable_progress_webhook` | no | Also send `progress` notifications |
@@ -143,7 +145,7 @@ Each also accepts `folder_prefix` and `base_folder`.
 | `id` | Job ID |
 | `status` | Current status, see [Waiting for completion](#waiting-for-completion) |
 | `step` | Processing step while the job runs |
-| `s3_url` | Delivery URL of the main file; use it unchanged, query string included |
+| `s3_url` | Delivery URL of the main file; use it unchanged, query string included. Filled by `get_job` and `wait_for_job`, empty in `list_jobs` |
 | `subtitle_url` | Delivery URL of the subtitles |
 | `file_size` | Size of the delivered file, in bytes |
 | `error` | Human-readable reason; the text can change |
@@ -187,7 +189,7 @@ The API uses these statuses:
 A bulk request and a batch are different things:
 
 - A **bulk request** submits 1 to 100 URLs that share the same options. Its `batch_id` groups the jobs, but it cannot be read with `GET /batch/{id}`: follow each returned job ID. The API can accept only part of the list: compare the returned total with the number of URLs you sent. `rejected_jobs` in the response then gives the refused positions, from 0. Read it with `result.get("rejected_jobs")`.
-- A **batch** is created by the API when the URL of a job is a playlist, a channel or a Spotify show. It has its own status and counters.
+- A **batch** is created by the API when the URL of a job is a playlist, a channel or a Spotify show. It has its own status and counters. A video link that also names a playlist (`watch?v=…&list=PL…`) counts as a playlist: every video is downloaded, and each one is billed.
 
 | Batch status | Meaning |
 |---|---|
@@ -217,7 +219,7 @@ A bulk request and a batch are different things:
 
 The four specific classes derive from `TornadoAPIError`, which has `status_code`, `response_body` and `message`. All are exported by `tornado_sdk`. A wait that expires raises the built-in `TimeoutError`, not a `TornadoError`.
 
-Branch on the status and on the failure kind, not on the text of the error.
+Branch on `status` and `error_type`. The text of `error` can change. The stable reason code of the API (`failure_kind`) is not exposed by this version.
 
 ## Retries and timeouts
 
@@ -230,11 +232,15 @@ Branch on the status and on the failure kind, not on the text of the error.
 
 There is no random jitter and no upper limit on `Retry-After`. After a 429 on the last attempt, the client also waits before it raises.
 
-These rules apply to every method, including `create_job`, `create_bulk_jobs` and `retry_job`. A server error or a timeout can hide a job that was created, so a retry can create a second one. To avoid it, use a client with `max_retries=0` for creation, and look at `list_jobs` before you submit again.
+These rules apply to every method, including `create_job`, `create_bulk_jobs` and `retry_job`. A server error or a timeout can hide a job that was created, so a retry can create a second one, and both are billed. This version sends no idempotency key. For creation, use a client with `max_retries=0`, and after an error look at `list_jobs` before you submit again.
+
+**Before you submit again after an error:** an error without a response does not prove that nothing was created. The API can keep creating jobs, for example for a long channel, after the client gave up. Look at `list_jobs` first, because a second submission is downloaded and billed too.
+
+The end of a wait does not stop the job: it continues on the server. [Cancelling a job](https://docs.tornadoapi.io/api-reference/jobs/cancel) while it downloads is billed for the data already downloaded.
 
 ## Webhooks
 
-Tornado has two families of notifications. Endpoints created for an organization in the dashboard can carry a shared key in the `X-Tornado-Webhook-Key` header. Notifications sent to the `webhook_url` of a job can carry an `X-Tornado-Signature` header of the form `t=<unix-seconds>,v1=<hex-hmac>` when signing is enabled for your key.
+Tornado has two families of notifications. Endpoints created for an organization in the dashboard use one of two modes, chosen there: a shared key in the `X-Tornado-Webhook-Key` header, or an HMAC signature in `X-Tornado-Signature`. In signature mode the shared key is not sent, so check the mode of your endpoint first. Notifications sent to the `webhook_url` of a job can carry an `X-Tornado-Signature` header of the form `t=<unix-seconds>,v1=<hex-hmac>` when signing is enabled for your key.
 
 | Family | Event | Sent when |
 |---|---|---|
@@ -290,6 +296,8 @@ result = client.sync_create_bulk_jobs(
     format="mp4",
 )
 print(result["job_ids"])
+for refused in result.get("rejected_jobs") or []:
+    print("refused:", refused)
 ```
 
 Handle errors:
@@ -327,4 +335,4 @@ When you add a method, add its synchronous wrapper if it is useful in scripts, e
 
 ## Publishing
 
-The build uses `setuptools` and the version is set in `pyproject.toml`. The repository contains no release automation: publication to PyPI is a manual step. Change the version, run the tests, build the distribution, then upload it. The repository has no version tag at this commit.
+The build uses `setuptools` and the version is set in `pyproject.toml`. The package is not published on PyPI and the repository has no version tag: installation goes through GitHub. The repository contains no release automation.

@@ -26,7 +26,7 @@ Built on a purpose-built extraction engine written in Rust (not a yt-dlp wrapper
 ## Installation
 
 ```bash
-pip install tornado-sdk
+pip install git+https://github.com/Velys-Software/tornado-python-sdk
 ```
 
 Requires Python 3.10+. The only dependency is [`httpx`](https://www.python-httpx.org/).
