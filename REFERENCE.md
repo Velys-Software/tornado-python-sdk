@@ -76,7 +76,7 @@ All methods below are asynchronous.
 
 ### Account settings
 
-These methods change the settings saved on your account. Each returns a `dict`.
+These methods change the settings saved for the API key of the client, not those of your other keys. Each returns a `dict`.
 
 | Method | Route |
 |---|---|
@@ -96,7 +96,7 @@ There is no synchronous version of `create_job_full`, `wait_for_batch`, `rename_
 
 ### Not covered
 
-The SDK has no method for `POST /is-short` and `GET /spotify/show/{id}/hasVideo`. Call these routes with your own HTTP client.
+The SDK has no method for `POST /is-short`, `GET /spotify/show/{id}/hasVideo`, `GET /user/s3`, and `POST` or `DELETE /user/gdrive` (delivery to Google Drive). Call these routes with your own HTTP client.
 
 ## Job options
 
@@ -258,7 +258,7 @@ The client waits for the delay given by the API (`Retry-After` header in whole s
 
 **A retry never creates the same job twice.** `create_job` sends an idempotency key (`x-idempotency-key`), so the API returns the job of the first attempt instead of a second one. The other two calls have no such key, which is why they are not sent again once the API may have accepted them. The key covers one call of the method: if you call `create_job` again yourself, it is a new job.
 
-**Large playlists, channels and shows.** The API lists every item before it answers, which can take minutes. After `timeout` seconds, the client asks again for the result of the same creation, for up to 10 more minutes, outside the `max_retries` count. With `max_retries=0` it does not. Beyond about 2 minutes, a gateway can answer 5xx while the batch is still being created.
+**Large playlists, channels and shows.** The API lists every item before it answers, which can take minutes. After `timeout` seconds, the client sends the same request again. While the first one is still running, the API answers 409 with a delay, and the client keeps asking for up to 10 more minutes, outside the `max_retries` count. After that, the 409 is raised with `maybe_created` set. With `max_retries=0`, the client does not ask again. Beyond about 2 minutes, a gateway can answer 5xx while the batch is still being created.
 
 **Before you submit again after an error, look at `maybe_created`.** When it is true, the job or batch may exist: look for it with `list_jobs()` first, because a second submission is downloaded and billed too. When it is false, nothing was created.
 
