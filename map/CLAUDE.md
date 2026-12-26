@@ -18,21 +18,21 @@ Relevés sur `main` le 2026-12-05. Univers : `live` actif, `leftover` résiduel,
 
 | Concept | Ce que c'est | Univers | Source |
 |---|---|---|---|
-| client | Point d'entrée : clé API, URL de base, délais | live | `tornado_sdk/client.py:56` |
-| client-options | Options de construction (URL, délai, nouvelles tentatives) | live | `tornado_sdk/client.py:69` |
-| create-job | Création d'un job et ses options (format, résolution, découpe, live, destination) | live | `tornado_sdk/client.py:296`, `:368`, `tornado_sdk/models.py:49` |
-| job | Job renvoyé par l'API, avec son statut et ses fichiers | live | `tornado_sdk/models.py:302`, `tornado_sdk/client.py:385` |
-| job-status | Statuts d'un job et statuts terminaux | live | `tornado_sdk/models.py:27` |
-| wait | Attente d'un job ou d'un lot jusqu'à un statut terminal | live | `tornado_sdk/client.py:468`, `:630` |
-| bulk | Création de plusieurs jobs en une requête | live | `tornado_sdk/client.py:506`, `tornado_sdk/models.py:207` |
-| batch | Lot : lecture, renommage, démarrage | live | `tornado_sdk/client.py:584`, `:596`, `:616`, `tornado_sdk/models.py:477` |
-| metadata | Métadonnées d'une URL | live | `tornado_sdk/client.py:669`, `tornado_sdk/models.py:525` |
-| usage | Consommation du compte | live | `tornado_sdk/client.py:688`, `tornado_sdk/models.py:565` |
-| storage | Destination de stockage portée par le job ou par le compte | live | `tornado_sdk/models.py:800`, `tornado_sdk/client.py:701` |
-| errors | Hiérarchie des erreurs par statut HTTP | live | `tornado_sdk/exceptions.py:21`, `:33` |
-| retry | Nouvelles tentatives sur 429 et 5xx | live | `tornado_sdk/client.py:141` |
-| sync-api | Variantes synchrones des méthodes | live | `tornado_sdk/client.py:821` |
-| webhook | Absent : ce SDK ne vérifie pas les webhooks | ghost | — |
+| client | Point d'entrée : clé API, URL de base, délais | live | `tornado_sdk/client.py:255` |
+| client-options | Options de construction (URL, délai, nouvelles tentatives) | live | `tornado_sdk/client.py:267` |
+| create-job | Création d'un job et ses options (format, résolution, découpe, live, destination) | live | `tornado_sdk/client.py:473`, `:555`, `tornado_sdk/models.py:69` |
+| job | Job renvoyé par l'API, avec son statut, ses fichiers et ses avis (`content_notice`, `reencoding_notice`) | live | `tornado_sdk/models.py:459`, `tornado_sdk/client.py:576` |
+| job-status | Statuts d'un job et statuts terminaux ; un statut inconnu devient `UNKNOWN` et son texte reste dans `raw_status` | live | `tornado_sdk/models.py:28` |
+| wait | Attente d'un job ou d'un lot jusqu'à un statut terminal ; un statut inconnu lève `UnknownStatusError` | live | `tornado_sdk/client.py:674`, `:838` |
+| bulk | Création de plusieurs jobs en une requête | live | `tornado_sdk/client.py:710`, `tornado_sdk/models.py:227` |
+| batch | Lot : lecture, renommage, démarrage | live | `tornado_sdk/client.py:792`, `:804`, `:824`, `tornado_sdk/models.py:663` |
+| metadata | Métadonnées d'une URL | live | `tornado_sdk/client.py:871`, `tornado_sdk/models.py:728` |
+| usage | Consommation du compte | live | `tornado_sdk/client.py:890`, `tornado_sdk/models.py:768` |
+| storage | Destination de stockage portée par le job ou par le compte | live | `tornado_sdk/models.py:1005`, `tornado_sdk/client.py:903` |
+| errors | Hiérarchie des erreurs par statut HTTP | live | `tornado_sdk/exceptions.py:22`, `:52` |
+| retry | Nouvelles tentatives sur 429, 5xx et connexion perdue, sans jamais créer deux fois ; `maybe_created` sur l'erreur dit qu'un job existe peut-être | live | `tornado_sdk/client.py:352` |
+| sync-api | Variantes synchrones des méthodes | live | `tornado_sdk/client.py:1032` |
+| webhook | Type du corps `job_completed` seulement : ce SDK ne reçoit ni ne vérifie les webhooks | live | `tornado_sdk/models.py` (`JobCompletedWebhook`) |
 
 ## Règles
 

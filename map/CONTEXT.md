@@ -12,7 +12,7 @@ Tout le code de la bibliothèque est actif. Les tests et exemples ne sont pas li
 
 | Nom | Sens 1 | Sens 2 |
 |---|---|---|
-| Stockage | Destination inline portée par le job : `tornado_sdk/models.py:800` | Configuration du compte (`configure_s3`, `configure_blob`…) : `tornado_sdk/client.py:701` |
+| Stockage | Destination inline portée par le job : `tornado_sdk/models.py:1005` | Configuration du compte (`configure_s3`, `configure_blob`…) : `tornado_sdk/client.py:903` |
 
 ## Frontières
 
