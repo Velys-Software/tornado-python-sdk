@@ -56,7 +56,7 @@ from tornado_sdk.exceptions import (
     ValidationError,     # 400 - invalid request parameters
 )
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 # Public API surface - everything importable via `from tornado_sdk import *`
 __all__ = [
