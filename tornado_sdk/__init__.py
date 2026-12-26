@@ -25,6 +25,10 @@ from tornado_sdk.client import TornadoClient
 from tornado_sdk.models import (
     Job,
     JobStatus,
+    ClipFile,
+    ContentNotice,
+    CreationResponse,
+    JobCompletedWebhook,
     CreateJobRequest,
     CreateBulkRequest,
     BulkJobItem,
@@ -44,6 +48,7 @@ from tornado_sdk.models import (
 # -- Exception hierarchy ------------------------------------------------------
 from tornado_sdk.exceptions import (
     TornadoError,        # Base exception for all SDK errors
+    UnknownStatusError,  # wait_for_*: status added to the API after this version
     TornadoAPIError,     # HTTP error returned by the API (has status_code)
     AuthenticationError, # 401/403 - invalid or missing API key
     RateLimitError,      # 429 - rate limit exceeded (has retry_after)
@@ -60,6 +65,10 @@ __all__ = [
     # Models
     "Job",
     "JobStatus",
+    "ClipFile",
+    "ContentNotice",
+    "CreationResponse",
+    "JobCompletedWebhook",
     "CreateJobRequest",
     "CreateBulkRequest",
     "BulkJobItem",
@@ -75,6 +84,7 @@ __all__ = [
     "InlineStorageConfig",
     # Exceptions
     "TornadoError",
+    "UnknownStatusError",
     "TornadoAPIError",
     "AuthenticationError",
     "RateLimitError",

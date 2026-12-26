@@ -7,7 +7,8 @@ provides a ``to_dict()`` method for serialization (request models) or a
 
 Models are grouped into:
     - Request models: CreateJobRequest, CreateBulkRequest, BulkJobItem
-    - Response models: Job, BatchJob, MetadataResponse, UsageResponse
+    - Response models: Job, CreationResponse, BatchJob, MetadataResponse, UsageResponse
+    - Received JSON: ContentNotice, ClipFile, JobCompletedWebhook
     - Storage configs: S3StorageConfig, BlobStorageConfig, GcsStorageConfig,
       OssStorageConfig, SlackWebhookConfig, InlineStorageConfig
 """
@@ -16,7 +17,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Optional
+from typing import Any, Optional, TypedDict
 
 
 # =============================================================================
@@ -25,19 +26,38 @@ from typing import Any, Optional
 
 
 class JobStatus(str, Enum):
-    """Possible states of a download job in the pipeline.
+    """Possible states of a download job.
 
-    Lifecycle: Pending -> Downloading -> Muxing -> Uploading -> Completed
-    A job can transition to Failed or Cancelled from any active state.
+    Lifecycle: Pending -> Processing -> one of the final states below. The stage
+    of a job being processed is in ``Job.step``.
     """
 
     PENDING = "Pending"           # Queued, waiting for a worker to pick it up
-    DOWNLOADING = "Downloading"   # Worker is downloading video/audio streams
-    MUXING = "Muxing"             # FFmpeg is muxing audio+video into final container
-    UPLOADING = "Uploading"       # Uploading the final file to cloud storage
-    COMPLETED = "Completed"       # Done - s3_url is available
-    FAILED = "Failed"             # Failed - check error and error_type fields
-    CANCELLED = "Cancelled"       # Cancelled by user via DELETE /jobs/:id
+    PROCESSING = "Processing"     # A worker is on it: see Job.step
+    DOWNLOADING = "Downloading"   # Not sent by the current API (stage: Job.step)
+    MUXING = "Muxing"             # Not sent by the current API (stage: Job.step)
+    UPLOADING = "Uploading"       # Not sent by the current API (stage: Job.step)
+    COMPLETED = "Completed"       # Final: s3_url is available
+    FAILED = "Failed"             # Final: check error and error_type fields
+    WARNING = "Warning"           # Final: the content was refused (private, geo-blocked...)
+    SKIPPED = "Skipped"           # Final: deliberately not processed
+    CANCELLED = "Cancelled"       # Final: cancelled by user via DELETE /jobs/:id
+    CANCELLED_BY_ADMIN = "CancelledByAdmin"  # Final: cancelled by an operator
+    UNKNOWN = "Unknown"           # Added to the API after this version: see Job.raw_status
+
+
+_TERMINAL_STATUSES = frozenset(
+    {
+        JobStatus.COMPLETED,
+        JobStatus.FAILED,
+        JobStatus.WARNING,
+        JobStatus.SKIPPED,
+        JobStatus.CANCELLED,
+        JobStatus.CANCELLED_BY_ADMIN,
+    }
+)
+
+BATCH_STATUSES = frozenset({"paused", "processing", "completed", "finished", "failed"})
 
 
 # =============================================================================
@@ -298,6 +318,143 @@ class CreateBulkRequest:
 # =============================================================================
 
 
+class _ContentNoticeFields(TypedDict):
+    code: str                       # "beginning_unavailable"
+    message: str                    # For humans: read the other fields instead
+    estimated_start_seconds: float  # Estimated position in the video where the file starts
+    first_served_segment: int       # First segment available at the source
+
+
+class ContentNotice(_ContentNoticeFields, total=False):
+    """Why a completed file does not start at the beginning of the video.
+
+    The last two keys are present only if the source served just the end of a
+    live replay.
+    """
+
+    delivered_seconds: float      # Measured duration of the file
+    source_duration_seconds: int  # Duration announced by the source
+
+
+class ClipFile(TypedDict):
+    """One excerpt of a job that asked for several clips."""
+
+    clip_start: str
+    clip_end: str
+    s3_key: str
+    s3_url: Optional[str]
+    file_size: int
+
+
+class JobCompletedWebhook(TypedDict, total=False):
+    """JSON body of the ``job_completed`` webhook, to annotate your handler with."""
+
+    type: str
+    job_id: str
+    status: str
+    url: str
+    key: str
+    s3_url: Optional[str]
+    folder: Optional[str]
+    title: Optional[str]
+    description: Optional[str]
+    release_date: Optional[str]
+    channel: Optional[str]
+    subtitle_key: Optional[str]
+    subtitle_url: Optional[str]
+    thumbnail_key: Optional[str]
+    thumbnail_url: Optional[str]
+    content_notice: ContentNotice  # Only if the file lacks the start of the video
+    clip_files: list[ClipFile]     # Only if the job asked for several clips
+
+
+class CreationResponse(dict[str, Any]):
+    """Answer of the API to a creation: a plain dict, with its documented keys typed.
+
+    A key that the API did not send reads as None, or as an empty list.
+    """
+
+    @property
+    def job_id(self) -> Optional[str]:
+        """New job (single video, or retry)."""
+        return self.get("job_id")
+
+    @property
+    def batch_id(self) -> Optional[str]:
+        """Batch, if several jobs were created."""
+        return self.get("batch_id")
+
+    @property
+    def reencoding_notice(self) -> Optional[str]:
+        """Set if the file will be delivered without the re-encoding asked for."""
+        return self.get("reencoding_notice")
+
+    @property
+    def total_episodes(self) -> Optional[int]:
+        """Show: number of episodes."""
+        return self.get("total_episodes")
+
+    @property
+    def paused(self) -> Optional[bool]:
+        """Show: True if the batch waits for ``start_batch()``."""
+        return self.get("paused")
+
+    @property
+    def episodes(self) -> list[dict[str, Any]]:
+        """Show: ``job_id``, ``url`` and ``title`` of each episode."""
+        return self.get("episodes") or []
+
+    @property
+    def episode_jobs(self) -> list[str]:
+        """Show: job IDs."""
+        return self.get("episode_jobs") or []
+
+    @property
+    def total_videos(self) -> Optional[int]:
+        """Playlist or channel: number of videos."""
+        return self.get("total_videos")
+
+    @property
+    def video_jobs(self) -> list[str]:
+        """Playlist or channel: job IDs."""
+        return self.get("video_jobs") or []
+
+    @property
+    def channel_id(self) -> Optional[str]:
+        """Channel: its ID."""
+        return self.get("channel_id")
+
+    @property
+    def playlist_id(self) -> Optional[str]:
+        """Channel: ID of the playlist of its uploads."""
+        return self.get("playlist_id")
+
+    @property
+    def total_jobs(self) -> Optional[int]:
+        """Bulk: number of jobs accepted."""
+        return self.get("total_jobs")
+
+    @property
+    def job_ids(self) -> list[str]:
+        """Bulk: job IDs, in the order of the accepted items."""
+        return self.get("job_ids") or []
+
+    @property
+    def rejected_jobs(self) -> list[int]:
+        """Bulk: positions (from 0) of the items to send again."""
+        return self.get("rejected_jobs") or []
+
+    @property
+    def original_job_id(self) -> Optional[str]:
+        """Retry: the job that was retried."""
+        return self.get("original_job_id")
+
+    @property
+    def message(self) -> Optional[str]:
+        """Retry: outcome, for humans."""
+        return self.get("message")
+
+
 @dataclass
 class Job:
     """Represents a download job returned by GET /jobs/:id or GET /jobs.
@@ -308,7 +465,8 @@ class Job:
     Key properties:
         - ``is_completed``: True if status == Completed
         - ``is_failed``: True if status == Failed
-        - ``is_terminal``: True if the job won't change state anymore
+        - ``is_terminal``: True if the job won't change state anymore.
+          In a polling loop of your own, stop on ``JobStatus.UNKNOWN`` too.
         - ``s3_url``: Download URL for the output file (available when completed)
     """
 
@@ -378,18 +536,29 @@ class Job:
     enable_progress_webhook: Optional[bool] = None # Progress webhooks enabled
     marketplace_source: Optional[str] = None       # Marketplace origin (RapidAPI, Apify, etc.)
 
+    # -- More output fields ---------------------------------------------------
+    thumbnail_url: Optional[str] = None            # Presigned URL for the thumbnail (if requested)
+    s3_key: Optional[str] = None                   # Object key: list_jobs() gives it instead of s3_url
+    content_notice: Optional[ContentNotice] = None  # Set if the file lacks the start of the video
+    reencoding_notice: Optional[str] = None        # Set if delivered without the re-encoding asked for
+    clip_files: list[ClipFile] = field(default_factory=list)  # One per clip, if several were asked for
+    failure_kind: Optional[str] = None             # Class of the failure (e.g. "geo_blocked"), if known
+    failure: Optional[dict[str, Any]] = None       # Details of that failure
+    webhook_attempts: Optional[int] = None         # Deliveries attempted for the outcome webhook
+    webhook_last_error: Optional[str] = None       # Why the last of them failed
+    raw_status: Optional[str] = None               # Status as sent by the API
+
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Job:
         """Deserialize a job from the API JSON response.
 
-        Handles unknown status values gracefully by defaulting to PENDING.
+        A status added to the API after this version reads as ``JobStatus.UNKNOWN``.
         """
-        status_str = data.get("status", "Pending")
+        raw_status = data.get("status")
         try:
-            status = JobStatus(status_str)
+            status = JobStatus(raw_status)
         except ValueError:
-            # Unknown status value from a newer API version - default to Pending
-            status = JobStatus.PENDING
+            status = JobStatus.UNKNOWN
 
         return cls(
             id=data["id"],
@@ -450,6 +619,16 @@ class Job:
             wait_for_video=data.get("wait_for_video"),
             enable_progress_webhook=data.get("enable_progress_webhook"),
             marketplace_source=data.get("marketplace_source"),
+            thumbnail_url=data.get("thumbnail_url"),
+            s3_key=data.get("s3_key"),
+            content_notice=data.get("content_notice"),
+            reencoding_notice=data.get("reencoding_notice"),
+            clip_files=data.get("clip_files") or [],
+            failure_kind=data.get("failure_kind"),
+            failure=data.get("failure"),
+            webhook_attempts=data.get("webhook_attempts"),
+            webhook_last_error=data.get("webhook_last_error"),
+            raw_status=raw_status,
         )
 
     @property
@@ -459,36 +638,45 @@ class Job:
 
     @property
     def is_failed(self) -> bool:
-        """True if the job failed. Check ``error`` for details."""
+        """True if processing failed. Check ``error`` for details.
+
+        A refused content (private, geo-blocked...) is ``JobStatus.WARNING``, not
+        a failure: ``error`` is set for both.
+        """
         return self.status == JobStatus.FAILED
 
     @property
     def is_cancelled(self) -> bool:
-        """True if the job was cancelled by the user."""
-        return self.status == JobStatus.CANCELLED
+        """True if the job was cancelled, by the user or by an operator."""
+        return self.status in (JobStatus.CANCELLED, JobStatus.CANCELLED_BY_ADMIN)
 
     @property
     def is_terminal(self) -> bool:
-        """True if the job is in a final state and will not change anymore."""
-        return self.status in (JobStatus.COMPLETED, JobStatus.FAILED, JobStatus.CANCELLED)
+        """True if the job is in a final state and will not change anymore.
+
+        False for ``JobStatus.UNKNOWN``, which may be final or not.
+        """
+        return self.status in _TERMINAL_STATUSES
 
 
 @dataclass
 class BatchJob:
     """Represents a batch download returned by GET /batch/:id.
 
-    Batches are created automatically when submitting a Spotify show URL,
-    or manually via POST /jobs/bulk. Each batch contains multiple episode jobs.
+    Batches are created automatically when submitting a Spotify show or YouTube
+    playlist URL. The batch_id of ``create_bulk_jobs()`` only groups its jobs: it
+    has no batch status, follow each of its job_ids instead.
     """
 
     id: str                                        # Batch UUID
     show_url: str                                  # Original Spotify show URL
-    status: str                                    # Batch status: "paused", "processing", "completed"
+    status: str                                    # "paused", "processing", "completed" or "finished"
     folder: Optional[str] = None                   # S3 folder prefix for all episodes
     total_episodes: int = 0                        # Total number of episodes in the batch
     completed_episodes: int = 0                    # Episodes that finished successfully
     failed_episodes: int = 0                       # Episodes that failed
     episode_jobs: list[str] = field(default_factory=list)  # List of individual job UUIDs
+    skipped_episodes: int = 0                      # Episodes deliberately not processed
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> BatchJob:
@@ -502,23 +690,38 @@ class BatchJob:
             completed_episodes=data.get("completed_episodes", 0),
             failed_episodes=data.get("failed_episodes", 0),
             episode_jobs=data.get("episode_jobs", []),
+            skipped_episodes=data.get("skipped_episodes", 0),
         )
 
     @property
     def is_completed(self) -> bool:
-        """True if the batch status is 'completed'."""
+        """True if every episode succeeded (batch status 'completed')."""
         return self.status == "completed"
+
+    @property
+    def is_finished(self) -> bool:
+        """True if no episode is left to process, whatever their outcome.
+
+        On a status this version does not know, only the counters decide.
+        """
+        return self.status in ("completed", "finished", "failed") or (
+            0 < self.total_episodes <= self._done_episodes
+        )
+
+    @property
+    def _done_episodes(self) -> int:
+        return self.completed_episodes + self.failed_episodes + self.skipped_episodes
 
     @property
     def progress_percent(self) -> float:
         """Overall batch progress as a percentage (0.0 - 100.0).
 
-        Includes both completed and failed episodes in the numerator,
-        since failed episodes are also "done" from a progress perspective.
+        Includes completed, failed and skipped episodes in the numerator,
+        since all of them are "done" from a progress perspective.
         """
         if self.total_episodes == 0:
             return 0.0
-        return (self.completed_episodes + self.failed_episodes) / self.total_episodes * 100
+        return self._done_episodes / self.total_episodes * 100
 
 
 @dataclass
@@ -583,6 +786,7 @@ class UsageResponse:
     max_duration_limit_seconds: Optional[int] = None    # Duration cap on this key (seconds)
     max_filesize_limit_bytes: Optional[int] = None      # File size cap on this key (bytes)
     max_filesize_limit_mb: Optional[float] = None       # File size cap in MB
+    billing_error: Optional[str] = None                 # Set if billing info could not be read
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> UsageResponse:
@@ -603,6 +807,7 @@ class UsageResponse:
             max_duration_limit_seconds=data.get("max_duration_limit_seconds"),
             max_filesize_limit_bytes=data.get("max_filesize_limit_bytes"),
             max_filesize_limit_mb=data.get("max_filesize_limit_mb"),
+            billing_error=data.get("billing_error"),
         )
 
 
@@ -634,7 +839,7 @@ class S3StorageConfig:
     bucket: str
     region: str
     access_key: str
-    secret_key: str
+    secret_key: str = field(repr=False)
     folder_prefix: Optional[str] = None
     base_folder: Optional[str] = None
 
@@ -672,8 +877,8 @@ class BlobStorageConfig:
 
     account_name: str
     container: str
-    account_key: Optional[str] = None
-    sas_token: Optional[str] = None
+    account_key: Optional[str] = field(default=None, repr=False)
+    sas_token: Optional[str] = field(default=None, repr=False)
     folder_prefix: Optional[str] = None
     base_folder: Optional[str] = None
 
@@ -710,7 +915,7 @@ class GcsStorageConfig:
 
     project_id: str
     bucket: str
-    service_account_json: str
+    service_account_json: str = field(repr=False)
     folder_prefix: Optional[str] = None
     base_folder: Optional[str] = None
 
@@ -746,7 +951,7 @@ class OssStorageConfig:
     endpoint: str
     bucket: str
     access_key_id: str
-    access_key_secret: str
+    access_key_secret: str = field(repr=False)
     folder_prefix: Optional[str] = None
     base_folder: Optional[str] = None
 
@@ -780,7 +985,7 @@ class SlackWebhookConfig:
             Default: "all".
     """
 
-    webhook_url: str
+    webhook_url: str = field(repr=False)
     notify_level: Optional[str] = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -818,7 +1023,8 @@ class InlineStorageConfig:
         >>> storage = InlineStorageConfig.oss(endpoint=..., bucket=..., ...)
     """
 
-    _data: dict[str, Any] = field(default_factory=dict)  # Flat payload with "provider" tag
+    # Flat payload with "provider" tag. It holds credentials: kept out of repr().
+    _data: dict[str, Any] = field(default_factory=dict, repr=False)
 
     @classmethod
     def s3(
