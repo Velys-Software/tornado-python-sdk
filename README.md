@@ -1,5 +1,7 @@
 # Tornado Python SDK — YouTube Video Downloader API & Spotify Podcast Downloader
 
+Every method, option and default: [REFERENCE.md](https://github.com/Velys-Software/tornado-python-sdk/blob/main/REFERENCE.md).
+
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)](https://python.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
