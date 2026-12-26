@@ -96,7 +96,16 @@ There is no synchronous version of `create_job_full`, `wait_for_batch`, `rename_
 
 ### Not covered
 
-The SDK has no method for `POST /is-short`, `GET /spotify/show/{id}/hasVideo`, `GET /user/s3`, and `POST` or `DELETE /user/gdrive` (delivery to Google Drive). Call these routes with your own HTTP client.
+The SDK has no method for these routes. Call them with your own HTTP client.
+
+| Route | Role |
+|---|---|
+| `POST /is-short` | Tells whether a video is a Short |
+| `GET /spotify/show/{id}/hasVideo` | Tells whether a show has video |
+| `GET /user/s3` | Reads the saved S3 configuration |
+| `POST` and `DELETE /user/gdrive` | Delivery to Google Drive |
+| `GET` and `PUT /user/storage/failover` | Fallback storage |
+| `GET /user/webhook-secret`, `POST /user/webhook-secret/rotate` | Webhook signing. The first call turns it on |
 
 ## Job options
 
