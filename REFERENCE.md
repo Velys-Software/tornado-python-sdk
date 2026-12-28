@@ -235,14 +235,16 @@ A bulk request and a batch are different things:
 | `TornadoAPIError` | Any other HTTP error, and network errors after the last attempt (`status_code` is 0) |
 | `AuthenticationError` | 401 and 403 |
 | `RateLimitError` | 429 |
+| `ConflictError` | 409 |
 | `NotFoundError` | 404 |
 | `ValidationError` | 400 |
 | `UnknownStatusError` | `wait_for_job` or `wait_for_batch` read a status that this version does not know. It has `status` |
 
-`AuthenticationError`, `RateLimitError`, `NotFoundError` and `ValidationError` derive from `TornadoAPIError`, which has:
+`AuthenticationError`, `ConflictError`, `RateLimitError`, `NotFoundError` and `ValidationError` derive from `TornadoAPIError`, which has:
 
 | Attribute | Meaning |
 |---|---|
+| `code`, `reason`, `field` | Error code and optional details supplied by the API |
 | `status_code` | HTTP status, or 0 without a response |
 | `message`, `response_body` | Text and JSON body of the error |
 | `retry_after` | Seconds the API asks to wait, if it says so |
@@ -254,14 +256,16 @@ Branch on `status` and `failure_kind`. The text of `error` can change.
 
 ## Retries and timeouts
 
+The [API error policy](https://docs.tornadoapi.io/api-reference/errors) takes precedence. A terminal code such as `monthly_job_limit_reached` or `job_creation_unavailable` stops the call immediately. The latter can leave `maybe_created` set. A job creation with an uncertain reply can be retried under **the same idempotency key**. Bulk creation and job retries have no such guarantee. Other POST requests require a known retryable code after a server error.
+
 | Situation | `create_job`, `create_job_full` | `create_bulk_jobs`, `retry_job` | Other methods |
 |---|---|---|---|
 | 429 | retried | retried | retried |
 | Connection never established | retried | retried | retried |
-| 503 with a delay given by the API | retried | retried | retried |
-| Other 5xx | retried | not retried | retried |
+| 503 with an API delay and a retryable code or no code | retried | retried | retried |
+| Other 5xx | same key | not retried | retried subject to the POST rule above |
 | Timeout or connection lost after sending | retried | not retried | retried |
-| Other 4xx | raised at once, except the 409 below | raised at once | raised at once |
+| Other 4xx | raised at once, except the 409 below | raised at once | raised at once except for `idempotency_key_in_progress` |
 
 The client waits for the delay given by the API (`Retry-After` header in whole seconds, or the body), otherwise 1, 2, 4 seconds and so on. A delay above 60 seconds is not waited: the error is raised with `retry_after`.
 

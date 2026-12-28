@@ -11,7 +11,12 @@ Hierarchy:
         ├── AuthenticationError  (401, 403)
         ├── RateLimitError       (429, has retry_after)
         ├── NotFoundError        (404)
+        ├── ConflictError        (409)
         └── ValidationError      (400)
+
+Every API error body has the form ``{"error": code, "message": sentence, ...}``:
+``code`` is stable (branch on it), ``message`` is for people. The list of codes
+is at https://docs.tornadoapi.io/api-reference/errors.
 """
 
 from __future__ import annotations
@@ -55,7 +60,11 @@ class TornadoAPIError(TornadoError):
     Attributes:
         status_code: HTTP status code (e.g., 400, 401, 404, 429, 500).
         response_body: Parsed JSON response body from the API.
-        retry_after: Seconds the API asks to wait before retrying, if it says so.
+        code: Stable error code from the body's ``error`` field
+            (e.g. ``"key_paused"``), or None when the body has none.
+        field: The request field at fault, when the API names one.
+        reason: Why a key is paused (``"trial_ended"``...), for ``key_paused``.
+        retry_after: Seconds to wait before retrying, when the API says so.
         maybe_created: True if the call creates jobs and the API may have created
             them, or has (2xx ``status_code``). Look for them with ``list_jobs()``
             before calling again, or they may be created and billed twice.
@@ -70,7 +79,15 @@ class TornadoAPIError(TornadoError):
     ) -> None:
         self.status_code = status_code
         self.response_body = response_body or {}
-        self.retry_after = retry_after
+        if retry_after is None:
+            body_wait = self.response_body.get("retry_after")
+            if isinstance(body_wait, int) and not isinstance(body_wait, bool) and body_wait >= 0:
+                retry_after = body_wait
+        self.retry_after: Optional[int] = retry_after
+        code = self.response_body.get("error")
+        self.code: Optional[str] = code if isinstance(code, str) else None
+        self.field: Optional[str] = self.response_body.get("field")
+        self.reason: Optional[str] = self.response_body.get("reason")
         self.maybe_created = False
         super().__init__(message)
 
@@ -131,6 +148,24 @@ class NotFoundError(TornadoAPIError):
         response_body: Optional[dict[str, Any]] = None,
     ) -> None:
         super().__init__(message, status_code, response_body)
+
+
+class ConflictError(TornadoAPIError):
+    """Raised when the request conflicts with the current state.
+
+    HTTP status: 409 (Conflict).
+    Common causes: idempotency key still in progress or reused with another
+    request, batch already started. ``code`` says which.
+    """
+
+    def __init__(
+        self,
+        message: str = "Conflict with the current state",
+        status_code: int = 409,
+        response_body: Optional[dict[str, Any]] = None,
+        retry_after: Optional[int] = None,
+    ) -> None:
+        super().__init__(message, status_code, response_body, retry_after)
 
 
 class ValidationError(TornadoAPIError):

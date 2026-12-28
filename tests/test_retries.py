@@ -640,3 +640,58 @@ def test_client_survives_several_event_loops():
     finally:
         server.shutdown()
         server.server_close()
+
+
+@pytest.mark.parametrize("status, code, possible", [
+    (503, "job_creation_unavailable", True),
+    (429, "monthly_job_limit_reached", False),
+    (409, "idempotency_key_reused", False),
+])
+@respx.mock
+def test_terminal_code_stops_even_with_retry_advice(call, waits, status, code, possible):
+    route = respx.post(f"{BASE_URL}/jobs").mock(
+        return_value=httpx.Response(status, json={"error": code, "retry_after": 2})
+    )
+    with pytest.raises(TornadoAPIError) as raised:
+        call("create_job", "https://example.com/v")
+    assert raised.value.code == code
+    assert raised.value.maybe_created is possible
+    assert route.call_count == 1
+    assert waits == []
+
+
+@respx.mock
+def test_pending_code_uses_same_key_and_header_wait(call, waits):
+    route = respx.post(f"{BASE_URL}/jobs").mock(side_effect=[
+        httpx.Response(409, headers={"Retry-After": "3"},
+                       json={"error": "idempotency_key_in_progress", "retry_after": 1}),
+        CREATED,
+    ])
+    assert call("create_job", "https://example.com/v") == "j1"
+    assert len(set(keys(route))) == 1
+    assert waits == [3]
+
+
+@pytest.mark.parametrize("code, attempts", [("metadata_timeout", 2), ("unlisted", 1)])
+@respx.mock
+def test_metadata_requires_a_known_retryable_code(call, waits, code, attempts):
+    route = respx.post(f"{BASE_URL}/metadata").mock(
+        return_value=httpx.Response(503, json={"error": code, "retry_after": 2})
+    )
+    with pytest.raises(TornadoAPIError) as raised:
+        call("get_metadata", "https://example.com/v", max_retries=1)
+    assert raised.value.code == code
+    assert route.call_count == attempts
+    assert waits == [2] * (attempts - 1)
+
+
+@respx.mock
+def test_unknown_server_code_with_delay_cannot_replay_bulk_creation(call, waits):
+    route = respx.post(f"{BASE_URL}/jobs/bulk").mock(
+        return_value=httpx.Response(503, json={"error": "unlisted", "retry_after": 1})
+    )
+    with pytest.raises(TornadoAPIError) as raised:
+        call("create_bulk_jobs", ["https://example.com/v"])
+    assert raised.value.maybe_created
+    assert route.call_count == 1
+    assert waits == []

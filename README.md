@@ -87,7 +87,7 @@ print(f"Download URL: {job.s3_url}")
 - **Live Stream Recording** — Record YouTube and Twitch live streams
 - **Subtitle Downloads** — Extract subtitles alongside video files
 - **Metadata Extraction** — Get video info (title, duration, resolution) without downloading
-- **Auto-Retry** — Automatic retry on rate limits (429), server errors (5xx) and lost connections, without ever creating the same job twice
+- **Auto-Retry** — Retries follow the API's [error retry policy](https://docs.tornadoapi.io/api-reference/errors)
 - **Type-Safe** — Full type hints and dataclass models
 - **Webhooks** — Completion, progress, and failure notifications
 - **Slack Notifications** — Get alerted on job failures via Slack webhooks
@@ -251,11 +251,17 @@ print(f"Storage: {usage.storage_usage_gb:.2f} GB")
 
 ## Error Handling
 
+Every API error has a stable code in `e.code` (branch on it) and a sentence for people in
+`e.message`. Some carry more: `e.field` (the request field at fault), `e.reason` (why a key is
+paused) and `e.retry_after` (seconds). The list of codes:
+https://docs.tornadoapi.io/api-reference/errors
+
 ```python
 from tornado_sdk.exceptions import (
-    AuthenticationError,  # 401/403 — invalid or missing API key
+    AuthenticationError,  # 401/403 — key missing, invalid or paused
     RateLimitError,       # 429 — rate limit exceeded (has retry_after)
     NotFoundError,        # 404 — job/batch not found
+    ConflictError,        # 409 — conflicts with the current state
     ValidationError,      # 400 — invalid request parameters
     TornadoAPIError,      # Other HTTP errors and lost connections
     UnknownStatusError,   # wait_for_job / wait_for_batch: status newer than this SDK
@@ -265,8 +271,11 @@ try:
     job = await client.get_job("00000000-0000-0000-0000-000000000000")
 except NotFoundError:
     print("Job not found")
-except AuthenticationError:
-    print("Invalid API key")
+except AuthenticationError as e:
+    if e.code == "key_paused":
+        print(f"Key paused ({e.reason}): {e.message}")
+    else:
+        print(e.message)
 except RateLimitError as e:
     print(f"Rate limited, retry after {e.retry_after}s")
 
@@ -293,6 +302,10 @@ def on_completed(event: JobCompletedWebhook) -> None:
     if notice:
         print(f"File starts at about {notice['estimated_start_seconds']}s into the video")
 ```
+
+See [Retries and timeouts](REFERENCE.md#retries-and-timeouts) for how
+the client handles an uncertain creation. If `e.maybe_created` is true,
+look for the job with `list_jobs()` before submitting it again.
 
 ## Authentication
 

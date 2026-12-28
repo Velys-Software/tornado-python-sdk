@@ -6,8 +6,7 @@ with the Tornado Video Downloader API. It supports:
 
 - **Async methods** (default): ``create_job``, ``get_job``, ``wait_for_job``, etc.
 - **Sync wrappers**: ``sync_create_job``, ``sync_get_job``, ``sync_wait_for_job``, etc.
-- **Auto-retry**: Configurable retry with exponential backoff on 429 and 5xx errors,
-  without ever creating the same job twice.
+- **Auto-retry**: Shared error policy and job-creation safeguards in ``_Attempts``.
 - **Connection pooling**: Reuses HTTP connections via httpx for performance.
 
 Usage:
@@ -35,6 +34,7 @@ import httpx
 
 from tornado_sdk.exceptions import (
     AuthenticationError,
+    ConflictError,
     NotFoundError,
     RateLimitError,
     TornadoAPIError,
@@ -80,6 +80,46 @@ def _as_api_error(error: Union[TornadoAPIError, httpx.HTTPError]) -> TornadoAPIE
     return wrapped
 
 
+# Retry policy by error code, copied from the API's error_retry_policy.json
+# (vendored in tests/fixtures/; test_retry_policy.py checks each set against it).
+# Never retried, whatever the status: e.g. job_creation_unavailable (the job may
+# exist: check GET /jobs) or monthly_job_limit_reached (lasts until the reset).
+_NEVER_RETRIED_CODES = frozenset(
+    {
+        "batch_data_missing",
+        "cancel_loop_detected",
+        "file_ownership_unverifiable",
+        "job_creation_unavailable",
+        "monthly_job_limit_reached",
+    }
+)
+# Retriable server errors on POSTs without the job-creation protocol.
+# _Attempts gives precedence to the replay guarantees of each endpoint.
+_RETRIED_5XX_CODES = frozenset(
+    {
+        "batch_partially_started",
+        "billing_status_unavailable",
+        "credential_encryption_unavailable",
+        "internal_error",
+        "marketplace_unavailable",
+        "metadata_timeout",
+        "quota_unavailable",
+        "rate_limiter_unavailable",
+        "service_busy",
+        "service_unavailable",
+        "source_timeout",
+        "source_unavailable",
+        "storage_delete_failed",
+        "storage_destination_unavailable",
+        "storage_timeout",
+    }
+)
+
+# The 4xx the API asks to send again after its wait: the same request, with the
+# same idempotency key, gets the earlier request's answer once it is ready.
+_RETRIED_4XX_CODES = frozenset({"idempotency_key_in_progress"})
+
+
 class _Attempts:
     """Says, for one request, whether and when it can be sent again.
 
@@ -90,6 +130,7 @@ class _Attempts:
     """
 
     def __init__(self, method: str, path: str, max_retries: int) -> None:
+        self._post = method == "POST"
         self._max_retries = max_retries
         self._done = 0
         self._pending_wait = 0.0
@@ -133,7 +174,9 @@ class _Attempts:
         # would lose the ID of what it creates, so this does not count as a retry.
         running = (
             isinstance(error, TornadoAPIError)
+            and self._keyed
             and error.status_code == 409
+            and error.code in (None, "not yet available", "idempotency_key_in_progress")
             and advice is not None
         )
         if isinstance(error, httpx.HTTPError):
@@ -143,8 +186,11 @@ class _Attempts:
             # The API turns a creation away with one of these before creating anything.
             refused = error.status_code == 429 or (
                 self._creates and error.status_code == 503 and advice is not None
+                and (error.code is None or error.code in _RETRIED_5XX_CODES)
             )
-            transient = error.status_code >= 500
+            transient = error.status_code >= 500 or (
+                error.status_code == 409 and error.code in _RETRIED_4XX_CODES
+            )
         if self._lost is None and (running or (transient and not refused)):
             self._lost = _as_api_error(error)
 
@@ -156,6 +202,13 @@ class _Attempts:
         ):
             self._pending_wait += max(advice, 1)
             return min(advice, _MAX_RETRY_WAIT)
+
+        if isinstance(error, TornadoAPIError):
+            if error.code in _NEVER_RETRIED_CODES:
+                return None
+            if (self._post and not self._creates and error.status_code >= 500
+                    and error.code not in _RETRIED_5XX_CODES):
+                return None
 
         attempt = self._done
         self._done += 1
@@ -199,6 +252,8 @@ def _retry_after(response: httpx.Response, body: dict[str, Any]) -> Optional[int
         body.get("retry_after"),
         body.get("retry_after_secs"),
     ):
+        if isinstance(value, bool):
+            continue
         try:
             return max(0, int(value))  # type: ignore[arg-type]
         except (TypeError, ValueError):
@@ -267,9 +322,8 @@ class TornadoClient:
         api_key: Your API key or Bearer token (depending on auth_mode).
         base_url: API base URL. Default: ``https://api.tornadoapi.io``.
         timeout: HTTP request timeout in seconds. Default: 30.
-        max_retries: Maximum retries on transient errors (429, 5xx).
-            Uses the wait the API asks for, else exponential backoff (1s, 2s,
-            4s, ...). ``create_bulk_jobs`` and ``retry_job`` are not sent again
+        max_retries: Maximum retries for errors allowed by the API policy.
+            Uses the wait the API asks for, else exponential backoff. ``create_bulk_jobs`` and ``retry_job`` are not sent again
             when the API may already have accepted them. A creation still
             running after ``timeout`` (large show or channel) is followed for
             up to 10 more minutes, outside this count. Default: 3.
@@ -422,11 +476,14 @@ class TornadoClient:
         try:
             body = response.json()
         except ValueError:
-            body = {"error": response.text}
+            body = {}
         if not isinstance(body, dict):
             body = {}
 
-        error_msg = body.get("error") or f"HTTP {response.status_code}"
+        error_msg = (
+            body.get("message") or body.get("error")
+            or response.text.strip() or f"HTTP {response.status_code}"
+        )
         retry_after = _retry_after(response, body)
 
         # Map HTTP status codes to specific exception types
@@ -434,6 +491,8 @@ class TornadoClient:
             raise AuthenticationError(error_msg, response.status_code, body)
         elif response.status_code == 404:
             raise NotFoundError(error_msg, response.status_code, body)
+        elif response.status_code == 409:
+            raise ConflictError(error_msg, 409, body, retry_after)
         elif response.status_code == 429:
             raise RateLimitError(error_msg, 429, body, retry_after)
         elif response.status_code == 400:

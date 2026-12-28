@@ -14,24 +14,24 @@ dépôt reste [README.md](../README.md).
 
 ## Concepts
 
-Relevés sur `main` le 2026-12-05. Univers : `live` actif, `leftover` résiduel, `ghost` non branché.
+Références du client revues lors de l’intégration de la politique des codes d’erreur. Univers : `live` actif, `leftover` résiduel, `ghost` non branché.
 
 | Concept | Ce que c'est | Univers | Source |
 |---|---|---|---|
-| client | Point d'entrée : clé API, URL de base, délais | live | `tornado_sdk/client.py:255` |
-| client-options | Options de construction (URL, délai, nouvelles tentatives) | live | `tornado_sdk/client.py:267` |
-| create-job | Création d'un job et ses options (format, résolution, découpe, live, destination) | live | `tornado_sdk/client.py:473`, `:555`, `tornado_sdk/models.py:69` |
-| job | Job renvoyé par l'API, avec son statut, ses fichiers et ses avis (`content_notice`, `reencoding_notice`) | live | `tornado_sdk/models.py:459`, `tornado_sdk/client.py:576` |
+| client | Point d'entrée : clé API, URL de base, délais | live | `tornado_sdk/client.py:310` |
+| client-options | Options de construction (URL, délai, nouvelles tentatives) | live | `tornado_sdk/client.py:340` |
+| create-job | Création d'un job et ses options (format, résolution, découpe, live, destination) | live | `tornado_sdk/client.py:532`, `:614`, `tornado_sdk/models.py:69` |
+| job | Job renvoyé par l'API, avec son statut, ses fichiers et ses avis (`content_notice`, `reencoding_notice`) | live | `tornado_sdk/models.py:459`, `tornado_sdk/client.py:635` |
 | job-status | Statuts d'un job et statuts terminaux ; un statut inconnu devient `UNKNOWN` et son texte reste dans `raw_status` | live | `tornado_sdk/models.py:28` |
-| wait | Attente d'un job ou d'un lot jusqu'à un statut terminal ; un statut inconnu lève `UnknownStatusError` | live | `tornado_sdk/client.py:674`, `:838` |
-| bulk | Création de plusieurs jobs en une requête | live | `tornado_sdk/client.py:710`, `tornado_sdk/models.py:227` |
-| batch | Lot : lecture, renommage, démarrage | live | `tornado_sdk/client.py:792`, `:804`, `:824`, `tornado_sdk/models.py:663` |
-| metadata | Métadonnées d'une URL | live | `tornado_sdk/client.py:871`, `tornado_sdk/models.py:728` |
-| usage | Consommation du compte | live | `tornado_sdk/client.py:890`, `tornado_sdk/models.py:768` |
-| storage | Destination de stockage portée par le job ou par le compte | live | `tornado_sdk/models.py:1005`, `tornado_sdk/client.py:903` |
-| errors | Hiérarchie des erreurs par statut HTTP | live | `tornado_sdk/exceptions.py:22`, `:52` |
-| retry | Nouvelles tentatives sur 429, 5xx et connexion perdue, sans jamais créer deux fois ; `maybe_created` sur l'erreur dit qu'un job existe peut-être | live | `tornado_sdk/client.py:352` |
-| sync-api | Variantes synchrones des méthodes | live | `tornado_sdk/client.py:1032` |
+| wait | Attente d'un job ou d'un lot jusqu'à un statut terminal ; un statut inconnu lève `UnknownStatusError` | live | `tornado_sdk/client.py:733`, `:897` |
+| bulk | Création de plusieurs jobs en une requête | live | `tornado_sdk/client.py:769`, `tornado_sdk/models.py:227` |
+| batch | Lot : lecture, renommage, démarrage | live | `tornado_sdk/client.py:851`, `:863`, `:883`, `tornado_sdk/models.py:663` |
+| metadata | Métadonnées d'une URL | live | `tornado_sdk/client.py:930`, `tornado_sdk/models.py:728` |
+| usage | Consommation du compte | live | `tornado_sdk/client.py:949`, `tornado_sdk/models.py:768` |
+| storage | Destination de stockage portée par le job ou par le compte | live | `tornado_sdk/models.py:1005`, `tornado_sdk/client.py:962` |
+| errors | Erreurs HTTP, code, champ, raison et conflit 409 | live | `tornado_sdk/exceptions.py:57`, `:153` |
+| retry | Politique par code et suivi des tentatives. Une création incertaine garde sa clé d’idempotence. L’erreur expose `maybe_created` | live | `tornado_sdk/client.py:83`, `:123`, `:168` |
+| sync-api | Variantes synchrones des méthodes | live | `tornado_sdk/client.py:1096` |
 | webhook | Type du corps `job_completed` seulement : ce SDK ne reçoit ni ne vérifie les webhooks | live | `tornado_sdk/models.py` (`JobCompletedWebhook`) |
 
 ## Règles
