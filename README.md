@@ -1,12 +1,13 @@
 # Tornado Python SDK — YouTube Video Downloader API & Spotify Podcast Downloader
 
-[![PyPI version](https://img.shields.io/pypi/v/tornado-sdk)](https://pypi.org/project/tornado-sdk/)
+Every method, option and default: [REFERENCE.md](https://github.com/Velys-Software/tornado-python-sdk/blob/main/REFERENCE.md).
+
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)](https://python.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 The official Python SDK for the [Tornado Video Downloader API](https://tornadoapi.io/) — the industrial-grade API to **download YouTube videos**, **Spotify podcasts**, and content from dozens of platforms at scale, with **direct cloud delivery** to S3, Azure Blob, GCS, Cloudflare R2, and more.
 
-Built on a purpose-built extraction engine written in Rust (not a yt-dlp wrapper), Tornado delivers a **99.998% extraction success rate**, sub-minute job completion, and scales from 100 to 100,000+ videos/day without code changes.
+Built on a purpose-built extraction engine written in Rust, Tornado delivers a **99.998% extraction success rate**, sub-minute job completion, and scales from 100 to 100,000+ videos/day without code changes.
 
 > **100 GB free proof-of-concept included.** No credit card required. First download in under 5 minutes.
 >
@@ -24,8 +25,10 @@ Built on a purpose-built extraction engine written in Rust (not a yt-dlp wrapper
 ## Installation
 
 ```bash
-pip install tornado-sdk
+pip install git+https://github.com/Velys-Software/tornado-python-sdk.git
 ```
+
+This repository is the only source of the SDK: it is not published on PyPI, so do not install a package of the same name from there.
 
 Requires Python 3.10+. The only dependency is [`httpx`](https://www.python-httpx.org/).
 
@@ -142,6 +145,14 @@ await client.retry_job(job_id)
 await client.delete_job_file(job_id)
 ```
 
+`job.content_notice` is set when the file does not start at the beginning of the video, and `job.reencoding_notice` when it was delivered without the re-encoding you asked for. To read the answer to a creation instead of just its ID, use `create_job_full()`: it returns a dict whose documented keys are also typed attributes (`created.reencoding_notice`, `created.video_jobs`...).
+
+#### Large playlists, channels and shows
+
+The API lists every item before it answers, which can take minutes. The client waits for `timeout` seconds (30 by default), then asks again for the result of the same creation, for up to 10 more minutes. To wait longer on the first request, use `TornadoClient(api_key="...", timeout=120)`. Beyond about 2 minutes a gateway can answer with a 5xx error while the batch is still being created.
+
+If `create_job()` still raises and the error has `maybe_created` set, look for the batch with `list_jobs()` before you call it again: its jobs carry the same `batch_id`. A second call would create, and bill, a second batch.
+
 ### Bulk YouTube Video Downloads
 
 Download up to 100 videos in a single API call — no rate limits, no blocked requests.
@@ -149,16 +160,23 @@ Download up to 100 videos in a single API call — no rate limits, no blocked re
 ```python
 from tornado_sdk import BulkJobItem
 
-result = await client.create_bulk_jobs(
-    jobs=[
-        "https://youtube.com/watch?v=...",
-        BulkJobItem(url="https://youtube.com/watch?v=...", filename="custom-name"),
-    ],
-    folder="my-playlist",
-    max_resolution="1080",
-)
+items = [
+    "https://youtube.com/watch?v=...",
+    BulkJobItem(url="https://youtube.com/watch?v=...", filename="custom-name"),
+]
+options = {"folder": "my-playlist", "max_resolution": "1080"}
+
+result = await client.create_bulk_jobs(items, **options)
 # result = {"batch_id": "...", "total_jobs": 2, "job_ids": ["...", "..."]}
+job_ids = result.job_ids
+
+# Positions (from 0) of the items that could not be queued: only those are sent again
+if result.rejected_jobs:
+    again = await client.create_bulk_jobs([items[i] for i in result.rejected_jobs], **options)
+    job_ids += again.job_ids
 ```
+
+`create_bulk_jobs()` and `retry_job()` are not sent again once the API may have accepted them. If one raises an error with `maybe_created` set, check `list_jobs()` before you call it again.
 
 ### Spotify Podcast Downloader (Batch)
 
@@ -245,11 +263,12 @@ from tornado_sdk.exceptions import (
     NotFoundError,        # 404 — job/batch not found
     ConflictError,        # 409 — conflicts with the current state
     ValidationError,      # 400 — invalid request parameters
-    TornadoAPIError,      # Other HTTP errors
+    TornadoAPIError,      # Other HTTP errors and lost connections
+    UnknownStatusError,   # wait_for_job / wait_for_batch: status newer than this SDK
 )
 
 try:
-    job = await client.get_job("invalid-id")
+    job = await client.get_job("00000000-0000-0000-0000-000000000000")
 except NotFoundError:
     print("Job not found")
 except AuthenticationError as e:
@@ -259,13 +278,34 @@ except AuthenticationError as e:
         print(e.message)
 except RateLimitError as e:
     print(f"Rate limited, retry after {e.retry_after}s")
+
+try:
+    job_id = await client.create_job("https://youtube.com/watch?v=...")
+except TornadoAPIError as e:
+    if e.maybe_created:
+        print("The job may exist: look for it with list_jobs() before sending it again")
+    else:
+        print("Nothing was created")
 ```
 
-The client retries `429` and `5xx` on its own, waiting `retry_after` when the API gives it.
-It follows the API's retry policy: it never retries `monthly_job_limit_reached`,
-`cancel_loop_detected` or `job_creation_unavailable` (the job may have been created, so
-check `GET /jobs` before sending it again). A `POST` is resent only after a `5xx` the API
-answers before writing anything, or when the connection was refused.
+A status added to the API after your version of the SDK reads as `JobStatus.UNKNOWN`, with its text in `job.raw_status`. It may be a final one, so `is_terminal` is false, and `wait_for_job()` raises `UnknownStatusError` instead of waiting forever. In a polling loop of your own, stop on it too.
+
+## Webhooks
+
+The SDK does not receive or verify webhooks. `JobCompletedWebhook` describes the JSON of the `job_completed` event for your type checker:
+
+```python
+from tornado_sdk import JobCompletedWebhook
+
+def on_completed(event: JobCompletedWebhook) -> None:
+    notice = event.get("content_notice")
+    if notice:
+        print(f"File starts at about {notice['estimated_start_seconds']}s into the video")
+```
+
+See [Retries and timeouts](REFERENCE.md#retries-and-timeouts) for how
+the client handles an uncertain creation. If `e.maybe_created` is true,
+look for the job with `list_jobs()` before submitting it again.
 
 ## Authentication
 
@@ -297,6 +337,7 @@ client = TornadoClient(api_key="your_token", auth_mode="bearer")
 ```bash
 pip install -e ".[dev]"
 pytest
+mypy tornado_sdk
 ```
 
 ## Content and rights

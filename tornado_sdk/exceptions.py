@@ -6,7 +6,8 @@ inherit from TornadoAPIError which carries the status_code and response body.
 
 Hierarchy:
     TornadoError
-    └── TornadoAPIError (has status_code, response_body)
+    ├── UnknownStatusError (has status)
+    └── TornadoAPIError (has status_code, response_body, maybe_created)
         ├── AuthenticationError  (401, 403)
         ├── RateLimitError       (429, has retry_after)
         ├── NotFoundError        (404)
@@ -35,6 +36,24 @@ class TornadoError(Exception):
         super().__init__(message)
 
 
+class UnknownStatusError(TornadoError):
+    """Raised by the ``wait_for_*`` methods on a status this version does not know.
+
+    The status may be final, so waiting could never end. Update the SDK, or
+    decide from ``status`` and wait again if the job is still running.
+
+    Attributes:
+        status: The status as sent by the API.
+    """
+
+    def __init__(self, what: str, status: str) -> None:
+        self.status = status
+        super().__init__(
+            f"{what} has the status {status!r}, unknown to this version of the SDK: "
+            "it may be final, so the wait was stopped"
+        )
+
+
 class TornadoAPIError(TornadoError):
     """Error returned by the Tornado API as an HTTP response.
 
@@ -46,6 +65,9 @@ class TornadoAPIError(TornadoError):
         field: The request field at fault, when the API names one.
         reason: Why a key is paused (``"trial_ended"``...), for ``key_paused``.
         retry_after: Seconds to wait before retrying, when the API says so.
+        maybe_created: True if the call creates jobs and the API may have created
+            them, or has (2xx ``status_code``). Look for them with ``list_jobs()``
+            before calling again, or they may be created and billed twice.
     """
 
     def __init__(
@@ -59,13 +81,14 @@ class TornadoAPIError(TornadoError):
         self.response_body = response_body or {}
         if retry_after is None:
             body_wait = self.response_body.get("retry_after")
-            if isinstance(body_wait, int) and not isinstance(body_wait, bool):
+            if isinstance(body_wait, int) and not isinstance(body_wait, bool) and body_wait >= 0:
                 retry_after = body_wait
         self.retry_after: Optional[int] = retry_after
         code = self.response_body.get("error")
         self.code: Optional[str] = code if isinstance(code, str) else None
         self.field: Optional[str] = self.response_body.get("field")
         self.reason: Optional[str] = self.response_body.get("reason")
+        self.maybe_created = False
         super().__init__(message)
 
     def __str__(self) -> str:
@@ -97,8 +120,8 @@ class RateLimitError(TornadoAPIError):
     automatically when max_retries > 0.
 
     Attributes:
-        retry_after: Suggested wait time in seconds (``retry_after`` in the
-            body, else the Retry-After header).
+        retry_after: Suggested wait time in seconds (Retry-After header, else
+            the response body).
     """
 
     def __init__(
@@ -140,8 +163,9 @@ class ConflictError(TornadoAPIError):
         message: str = "Conflict with the current state",
         status_code: int = 409,
         response_body: Optional[dict[str, Any]] = None,
+        retry_after: Optional[int] = None,
     ) -> None:
-        super().__init__(message, status_code, response_body)
+        super().__init__(message, status_code, response_body, retry_after)
 
 
 class ValidationError(TornadoAPIError):

@@ -481,9 +481,11 @@ async def test_a_post_is_not_resent_after_an_unknown_5xx_or_a_never_code(monkeyp
     monkeypatch.setattr("asyncio.sleep", _no_sleep)
     retrying = TornadoClient(api_key="test-key", max_retries=3)
     with respx.mock:
-        route = respx.post(f"{BASE_URL}/jobs").mock(return_value=response)
+        # A bulk POST has no idempotency key. A single creation instead retrieves
+        # the lost response using its original key (covered in test_retries).
+        route = respx.post(f"{BASE_URL}/jobs/bulk").mock(return_value=response)
         with pytest.raises(TornadoAPIError):
-            await retrying.create_job("https://youtube.com/watch?v=abc")
+            await retrying.create_bulk_jobs(["https://youtube.com/watch?v=abc"])
         assert route.call_count == 1
     await retrying.close()
 

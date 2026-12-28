@@ -40,7 +40,7 @@ def test_retried_4xx_codes_follow_the_policy():
 
 
 def test_no_text_restates_the_retry_rules():
-    """The rules live in ``_should_retry`` and ``_retry_delay``; a sentence that
+    """The rules live in ``_Attempts``; a sentence that
     restates them ("429 and 5xx", "1s, 2s, 4s") goes stale when the policy moves."""
     root = Path(__file__).parent.parent
     stale = ("429 and 5xx", "429, 5xx", "(429)", "(5xx)", "1s, 2s, 4s")

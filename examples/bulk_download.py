@@ -16,22 +16,29 @@ async def main():
     # Create bulk jobs with mixed input types:
     # - Plain URL strings (filename auto-detected from video title)
     # - BulkJobItem objects (with custom filename)
-    result = await client.create_bulk_jobs(
-        jobs=[
-            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
-            "https://www.youtube.com/watch?v=9bZkp7q19f0",
-            BulkJobItem(url="https://www.youtube.com/watch?v=kJQP7kiw5Fk", filename="despacito"),
-        ],
-        folder="my-playlist",     # All files stored under this S3 prefix
-        max_resolution="1080",
-        format="mp4",
-    )
+    items = [
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        "https://www.youtube.com/watch?v=9bZkp7q19f0",
+        BulkJobItem(url="https://www.youtube.com/watch?v=kJQP7kiw5Fk", filename="despacito"),
+    ]
+    options = {
+        "folder": "my-playlist",  # All files stored under this S3 prefix
+        "max_resolution": "1080",
+        "format": "mp4",
+    }
+    result = await client.create_bulk_jobs(items, **options)
 
-    print(f"Batch ID: {result['batch_id']}")
-    print(f"Created {result['total_jobs']} jobs")
+    print(f"Batch ID: {result.batch_id}")
+    print(f"Created {result.total_jobs} jobs")
+    job_ids = result.job_ids
+
+    # Items that could not be queued: send only those again
+    if result.rejected_jobs:
+        again = await client.create_bulk_jobs([items[i] for i in result.rejected_jobs], **options)
+        job_ids += again.job_ids
 
     # Wait for each job individually and report results
-    for job_id in result["job_ids"]:
+    for job_id in job_ids:
         job = await client.wait_for_job(job_id, timeout=600)
         status = "OK" if job.is_completed else f"FAIL: {job.error}"
         print(f"  {job_id}: {status}")
