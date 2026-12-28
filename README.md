@@ -84,7 +84,7 @@ print(f"Download URL: {job.s3_url}")
 - **Live Stream Recording** — Record YouTube and Twitch live streams
 - **Subtitle Downloads** — Extract subtitles alongside video files
 - **Metadata Extraction** — Get video info (title, duration, resolution) without downloading
-- **Auto-Retry** — Automatic retry with exponential backoff on rate limits (429) and server errors (5xx)
+- **Auto-Retry** — Exponential backoff for eligible transient failures, with limits on unkeyed job creation
 - **Idempotent Job Creation** — Every `create_job()` carries an `x-idempotency-key`, so retries can never create duplicate jobs
 - **Type-Safe** — Full type hints and dataclass models
 - **Webhooks** — Completion, progress, and failure notifications — with HMAC signature verification (`verify_webhook_signature`)
@@ -175,6 +175,13 @@ for job_id in job_ids:
 > label only — `get_batch()` / `wait_for_batch()` / `start_batch()` return 404
 > for it, and per-job webhooks / inline storage / `paused` mode are not
 > supported in bulk. Prefer `bulk_youtube_jobs()` when you need those options.
+
+Both sync and async clients stop after an ambiguous failure of `create_bulk_jobs()`
+or `retry_job()`. The API may already have created jobs when a reply times out,
+a write fails, or a server error arrives. Check the existing jobs before trying
+again. These calls retry only on a connection or pool failure before sending,
+HTTP 429, or HTTP 503 with a numeric `Retry-After`. The usual `max_retries` limit
+applies. Individual `create_job()` requests reuse their idempotency key on retry.
 
 ### Spotify Podcast Downloader (Batch)
 

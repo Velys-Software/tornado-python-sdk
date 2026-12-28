@@ -176,9 +176,56 @@ class TornadoClient:
         (which would crash ``time.sleep`` in the sync path).
         """
         if retry_after is not None:
-            return max(0.0, min(float(retry_after), self.max_backoff))
+            return max(0.0, float(min(retry_after, self.max_backoff)))
         ceiling = min(float(2 ** attempt), self.max_backoff)
         return random.uniform(0.0, ceiling)
+
+    @staticmethod
+    def _retry_after(response: httpx.Response) -> Optional[int]:
+        value = response.headers.get("Retry-After")
+        if value is None:
+            return None
+        try:
+            return max(0, int(value))
+        except ValueError:
+            return None
+
+    def _next_delay(
+        self,
+        method: str,
+        path: str,
+        attempt: int,
+        error: Union[httpx.HTTPError, TornadoAPIError],
+        response: Optional[httpx.Response],
+    ) -> Optional[float]:
+        """Decide once for both transports whether another attempt is safe."""
+        if attempt >= self.max_retries:
+            return None
+        # These two job creation routes have no server-side idempotency key.
+        # A lost reply or a partial write can mean the job already exists.
+        unkeyed = method == "POST" and (path == "/jobs/bulk" or path.endswith("/retry"))
+        if isinstance(error, httpx.HTTPError):
+            if unkeyed and not isinstance(
+                error, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
+            ):
+                return None
+            return self._retry_delay(None, attempt)
+        if isinstance(error, RateLimitError):
+            return self._retry_delay(error.retry_after, attempt)
+        if error.status_code < 500:
+            return None
+        if unkeyed:
+            # The API signals a refusal before admission with 503 + Retry-After.
+            if error.status_code != 503 or response is None:
+                return None
+            raw = response.headers.get("Retry-After", "").strip()
+            if not (raw.isascii() and raw.isdecimal()):
+                return None
+            advice = self._retry_after(response)
+            if advice is None:
+                return None
+            return self._retry_delay(advice, attempt)
+        return self._retry_delay(None, attempt)
 
     async def _request(
         self,
@@ -198,48 +245,28 @@ class TornadoClient:
         Non-retryable errors (400, 401, 403, 404, 422) are raised immediately.
 
         ``headers`` are per-request extras merged over the client defaults
-        (e.g. ``x-idempotency-key``); they are identical across retries so a
-        retried POST is deduplicated server-side.
+        (e.g. ``x-idempotency-key``). POST /jobs reuses its key on retry.
+        Bulk creation and job retry stop when the API may have accepted the request.
         """
         client = await self._get_async_client()
-        last_exc: Optional[Exception] = None
-
-        for attempt in range(self.max_retries + 1):
+        attempt = 0
+        while True:
+            response = None
             try:
                 response = await client.request(
                     method, path, json=json, params=params, headers=headers
                 )
                 return self._handle_response(response)
-            except (RateLimitError, TornadoAPIError) as e:
-                # Retry on rate limit (429) — but ONLY while retries remain, and
-                # with the sleep clamped. This makes max_retries=0 fail fast and
-                # prevents a server-controlled Retry-After from blocking forever.
-                if isinstance(e, RateLimitError):
-                    if attempt < self.max_retries:
-                        await asyncio.sleep(self._retry_delay(e.retry_after, attempt))
-                        last_exc = e
-                        continue
-                    raise
-                # Retry on server errors (5xx) with clamped backoff
-                if isinstance(e, TornadoAPIError) and e.status_code >= 500:
-                    if attempt < self.max_retries:
-                        await asyncio.sleep(self._retry_delay(None, attempt))
-                        last_exc = e
-                        continue
-                # Non-retryable API errors (400, 401, 403, 404) — raise immediately
-                raise
-            except httpx.HTTPError as e:
-                # Network-level errors (timeout, connection refused, etc.)
-                if attempt < self.max_retries:
-                    await asyncio.sleep(self._retry_delay(None, attempt))
-                    last_exc = e
-                    continue
-                raise TornadoAPIError(
-                    self._format_network_error(method, path, e), 0
-                ) from e
-
-        # All retries exhausted — raise the last error
-        raise last_exc  # type: ignore[misc]
+            except (TornadoAPIError, httpx.HTTPError) as error:
+                delay = self._next_delay(method, path, attempt, error, response)
+                if delay is None:
+                    if isinstance(error, TornadoAPIError):
+                        raise
+                    raise TornadoAPIError(
+                        self._format_network_error(method, path, error), 0
+                    ) from error
+                await asyncio.sleep(delay)
+                attempt += 1
 
     def _request_sync(
         self,
@@ -254,37 +281,24 @@ class TornadoClient:
         Same retry logic as ``_request()`` but uses time.sleep instead of asyncio.sleep.
         """
         client = self._get_sync_client()
-        last_exc: Optional[Exception] = None
-
-        for attempt in range(self.max_retries + 1):
+        attempt = 0
+        while True:
+            response = None
             try:
                 response = client.request(
                     method, path, json=json, params=params, headers=headers
                 )
                 return self._handle_response(response)
-            except (RateLimitError, TornadoAPIError) as e:
-                if isinstance(e, RateLimitError):
-                    if attempt < self.max_retries:
-                        time.sleep(self._retry_delay(e.retry_after, attempt))
-                        last_exc = e
-                        continue
-                    raise
-                if isinstance(e, TornadoAPIError) and e.status_code >= 500:
-                    if attempt < self.max_retries:
-                        time.sleep(self._retry_delay(None, attempt))
-                        last_exc = e
-                        continue
-                raise
-            except httpx.HTTPError as e:
-                if attempt < self.max_retries:
-                    time.sleep(self._retry_delay(None, attempt))
-                    last_exc = e
-                    continue
-                raise TornadoAPIError(
-                    self._format_network_error(method, path, e), 0
-                ) from e
-
-        raise last_exc  # type: ignore[misc]
+            except (TornadoAPIError, httpx.HTTPError) as error:
+                delay = self._next_delay(method, path, attempt, error, response)
+                if delay is None:
+                    if isinstance(error, TornadoAPIError):
+                        raise
+                    raise TornadoAPIError(
+                        self._format_network_error(method, path, error), 0
+                    ) from error
+                time.sleep(delay)
+                attempt += 1
 
     @staticmethod
     def _format_network_error(method: str, path: str, exc: Exception) -> str:
@@ -338,17 +352,7 @@ class TornadoClient:
         elif response.status_code == 404:
             raise NotFoundError(error_msg, response.status_code, body)
         elif response.status_code == 429:
-            # Extract Retry-After header for rate limit backoff
-            retry_after = None
-            if "Retry-After" in response.headers:
-                try:
-                    # Clamp to >= 0: a negative Retry-After would otherwise crash
-                    # time.sleep() in the sync retry path with a raw ValueError.
-                    retry_after = max(0, int(response.headers["Retry-After"]))
-                except ValueError:
-                    # Non-integer (e.g. RFC 7231 HTTP-date) — fall back to backoff.
-                    pass
-            raise RateLimitError(error_msg, 429, body, retry_after)
+            raise RateLimitError(error_msg, 429, body, TornadoClient._retry_after(response))
         elif response.status_code in (400, 422):
             # 400: application-level validation errors ({"error": ...}).
             # 422: axum's JSON deserialization rejections (wrong type, out-of-
