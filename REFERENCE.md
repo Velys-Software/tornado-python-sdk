@@ -161,7 +161,7 @@ Each also accepts `folder_prefix` and `base_folder`.
 | `subtitle_url` | Delivery URL of the subtitles |
 | `thumbnail_url` | Delivery URL of the thumbnail |
 | `clip_files` | One entry per clip, when the job asked for several |
-| `content_notice` | Set when the file does not start at the beginning of the video |
+| `content_notice` | Set on a full-video job whose file starts later than the video, because the first part of a live replay could not be retrieved |
 | `reencoding_notice` | Set when the file was delivered without the re-encoding asked for |
 | `file_size` | Size of the delivered file, in bytes |
 | `error` | Human-readable reason; the text can change |
